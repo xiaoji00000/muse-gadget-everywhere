@@ -397,6 +397,12 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         activity.finish()   // back to the standby screen the page was opened from
     }
 
+    /** Standalone: a tap outside the conversation — on the list's empty part, or, through
+     *  ChatActivity, anywhere on the black around the reading column — leaves for the
+     *  standby screen, under the same guard as the idle return: never mid-reply,
+     *  mid-recording, mid-call, or with a draft or a photo in hand. */
+    internal fun leaveFromOutsideTap() { if (!idleHeld()) activity.finish() }
+
     /** Keep what was typed; the views stay (the activity may only be stopped, not destroyed). */
     fun snapshot() { field?.let { model.draft = it.text.toString() } }
 
@@ -494,7 +500,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
             // leaves for the standby screen, like tapping out of a native chat. The same guard
             // as the idle return applies: never mid-reply, mid-recording, mid-call, or with a
             // draft or a photo in hand, so a stray tap can't throw anything away.
-            val leave = View.OnClickListener { if (!idleHeld()) activity.finish() }
+            val leave = View.OnClickListener { leaveFromOutsideTap() }
             list.isClickable = true
             list.setOnClickListener(leave)
             scroll.setOnClickListener(leave)
