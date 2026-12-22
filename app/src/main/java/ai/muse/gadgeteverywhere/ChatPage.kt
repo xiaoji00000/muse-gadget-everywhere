@@ -305,6 +305,8 @@ class ChatPage(private val activity: Activity) {
             stripHandler.postDelayed(this, STRIP_REFRESH_MS)
         }
     }
+    private val idleHandler = Handler(Looper.getMainLooper())
+    private val idleTimeout = Runnable { onIdleTimeout() }
     private var audio: android.media.AudioManager? = null
     private var shownMic: Boolean? = null
     private var recorder: VoiceNoteRecorder? = null
@@ -338,6 +340,7 @@ class ChatPage(private val activity: Activity) {
         const val DICTATE = 42
         const val REQUEST_MIC = 62
         private const val STRIP_REFRESH_MS = 30_000L
+        private const val IDLE_MS = 90_000L
 
         /** Asks for the microphone; device tests replace these so no system dialog appears. */
         @Volatile var requestMic: (Activity) -> Unit = { it.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQUEST_MIC) }
@@ -348,9 +351,31 @@ class ChatPage(private val activity: Activity) {
 
     /** The activity stopped / started again with this page showing. */
     private var paused = false
-    fun pauseLive() { if (model.page === this) { paused = true; model.stopLive() } }
+    fun pauseLive() { if (model.page === this) { paused = true; model.stopLive(); idleHandler.removeCallbacks(idleTimeout) } }
     /** Back from the background: subscribe again and fetch what arrived meanwhile. */
-    fun resumeLive() { if (model.page === this && paused) { paused = false; model.startLive(); model.loadHistory() } }
+    fun resumeLive() { if (model.page === this && paused) { paused = false; model.startLive(); model.loadHistory(); pokeIdle() } }
+
+    /** A touch or a key anywhere in the window: the idle countdown starts over.
+     *  ControlActivity's dispatch hooks call this while the chat page is showing. */
+    fun userActed() { pokeIdle() }
+
+    private fun pokeIdle() {
+        if (container == null) return
+        idleHandler.removeCallbacks(idleTimeout)
+        if (!paused) idleHandler.postDelayed(idleTimeout, IDLE_MS)
+    }
+
+    /** Work in flight holds the page open: a reply still streaming in, a recording, a call,
+     *  dictation, a photo still being prepared, or a draft not yet sent. */
+    private fun idleHeld(): Boolean =
+        model.busy || model.preparing || model.lines.any { it.pending } ||
+            recorder != null || dictating || !callFree() || field?.text?.isNotBlank() == true
+
+    private fun onIdleTimeout() {
+        if (container == null || paused) return
+        if (idleHeld()) { pokeIdle(); return }   // check again after another idle span
+        activity.finish()   // back to the standby screen the page was opened from
+    }
 
     /** Keep what was typed; the views stay (the activity may only be stopped, not destroyed). */
     fun snapshot() { field?.let { model.draft = it.text.toString() } }
@@ -362,6 +387,7 @@ class ChatPage(private val activity: Activity) {
         audio?.unregisterAudioDeviceCallback(deviceCallback); audio = null
         CallSession.unobserve(callObserver)
         actionHost = null; pageRoot = null
+        idleHandler.removeCallbacks(idleTimeout)
         stripHandler.removeCallbacks(stripTicker)
         stripTime = null; stripNext = null; stripConn = null
         container = null; scroller = null; field = null; imageLabel = null; sendButton = null; attachButton = null; lastButton = null; recordButton = null; dictateButton = null; timeLabel = null
@@ -422,7 +448,7 @@ class ChatPage(private val activity: Activity) {
         val input = Ui.field(activity, activity.getString(R.string.chat_hint), true).apply { setText(model.draft) }
         field = input
         input.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) { model.draft = s?.toString().orEmpty(); updateSend() }
+            override fun afterTextChanged(s: Editable?) { model.draft = s?.toString().orEmpty(); updateSend(); pokeIdle() }
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
         })
@@ -452,6 +478,7 @@ class ChatPage(private val activity: Activity) {
         render()
         ChatModel.loadHistory()
         ChatModel.startLive()
+        pokeIdle()
     }
 
     /** Send reads as the primary action only when there is something to send (a draft or a photo);

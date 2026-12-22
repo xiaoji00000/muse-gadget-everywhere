@@ -347,8 +347,8 @@ class ControlActivity : Activity() {
         } }; dialog.show()
     }
     /** A press here is a user's, so Hey Muse may listen again. A screen in front alone is not: Muse can bring it there. */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean { WakeWord.userActed(this, event); return super.dispatchKeyEvent(event) }
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean { WakeWord.userActed(this, event); return super.dispatchTouchEvent(event) }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean { WakeWord.userActed(this, event); if (page == 5) chat.userActed(); return super.dispatchKeyEvent(event) }
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean { WakeWord.userActed(this, event); if (page == 5) chat.userActed(); return super.dispatchTouchEvent(event) }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         WakeWord.openedFromNotice(this, intent)
