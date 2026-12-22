@@ -423,7 +423,6 @@
     <string name="standby_cal_none">Nothing else today</string>
     <string name="standby_cal_no_permission">Calendar is not allowed</string>
     <string name="standby_cal_tomorrow">Tomorrow: %1$s</string>
-    <string name="standby_more">+%1$d more</string>
     <string name="standby_all_day">All day</string>
     <string name="standby_board">Board</string>
     <string name="standby_week">Week %1$d</string>
