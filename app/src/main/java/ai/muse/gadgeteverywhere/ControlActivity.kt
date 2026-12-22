@@ -349,7 +349,13 @@ class ControlActivity : Activity() {
     /** A press here is a user's, so Hey Muse may listen again. A screen in front alone is not: Muse can bring it there. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean { WakeWord.userActed(this, event); return super.dispatchKeyEvent(event) }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean { WakeWord.userActed(this, event); return super.dispatchTouchEvent(event) }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); WakeWord.openedFromNotice(this, intent) }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        WakeWord.openedFromNotice(this, intent)
+        // The standby screen's Muse pill arrives with a page to open; onCreate's extra alone
+        // would miss it whenever this activity already exists.
+        if (intent.hasExtra("page")) selectPage(intent.getIntExtra("page", page))
+    }
     override fun onSaveInstanceState(out: Bundle) {
         rememberFields(); chat.snapshot(); out.putInt("page", page); out.putString("message", message); out.putString("url", mediaUrl)
         out.putString("sceneName", sceneName); out.putString("sceneInterval", sceneInterval)
