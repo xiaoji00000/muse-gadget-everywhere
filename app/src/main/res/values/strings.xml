@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse Gadget Everywhere</string>
+    <string name="app_name">Mumu 终端</string>
     <string name="err_no_detail">no detail</string>
 
     <!-- PairActivity: the one screen every user reads. -->
