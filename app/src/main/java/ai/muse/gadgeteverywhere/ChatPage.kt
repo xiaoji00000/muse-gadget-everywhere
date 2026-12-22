@@ -492,6 +492,25 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
             list.isClickable = true
             list.setOnClickListener(leave)
             scroll.setOnClickListener(leave)
+            // Leaving downwards: the list itself scrolls vertically, so the exit gesture is
+            // its overscroll — already at the top and still pulling down past a threshold,
+            // under the same guard as the tap on empty space. The listener only observes and
+            // never consumes, so scrolling keeps every event exactly as before.
+            var pullStart = 0f
+            var pullFired = false
+            scroll.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { pullStart = event.y; pullFired = false }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!pullFired && scroll.scrollY == 0 && event.y - pullStart > activity.dp(72)) {
+                            pullFired = true
+                            if (!idleHeld()) activity.finish()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pullFired = false
+                }
+                false
+            }
         }
         val host = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         actionHost = host

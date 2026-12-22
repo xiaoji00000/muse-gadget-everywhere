@@ -22,6 +22,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -84,6 +85,8 @@ private const val DAY_MS = 86_400_000L
  * at a time; the others stay present at a low colour step (a dimmer palette, never alpha or blur),
  * so the eye always knows where everything lives. Tapping a zone emphasises it, tapping the clock
  * or the emphasised zone again settles back to the clock, and 60 s without a touch does the same.
+ * Swipes run parallel to the taps: from the clock, right opens the calendar and left the board,
+ * the opposite swipe from a wing comes back, and an upward fling on the clock opens the chat.
  * An emphasised wing scrolls: a drag inside it runs through its whole list, while a tap (a touch
  * without travel) still just switches the emphasis. The whole arrangement still wanders a little
  * every minute, so that nothing burns into the display.
@@ -145,6 +148,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private var downX = 0f; private var downY = 0f; private var gestured = false
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var velocityTracker: VelocityTracker? = null
 
     /** A tap that landed outside every zone and the pill. The hosting activity ends the screen on
      *  it; the screen saver leaves this null and simply stays. Scroll drags never reach it. */
@@ -401,22 +405,59 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
     }
 
-    /** Every touch passes through here first, so a tap and a scroll drag can be told apart before
-     *  either is acted on: travel beyond the touch slop makes the gesture a scroll (the wing's
-     *  ScrollView then runs it), and only a touch that lifts where it landed counts as a tap.
-     *  Scrolling also counts as activity for the idle timer, like any other touch. */
+    /** Every touch passes through here first, so a tap, a scroll drag and a swipe can be told
+     *  apart before any of them is acted on: travel beyond the touch slop makes the gesture a
+     *  drag (the wing's ScrollView then runs it if it is a scroll), a drag that ends as a fling
+     *  is handed to [swipe], and only a touch that lifts where it landed counts as a tap.
+     *  Dragging also counts as activity for the idle timer, like any other touch. */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { downX = event.x; downY = event.y; gestured = false; noteTouch() }
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x; downY = event.y; gestured = false; noteTouch()
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+            }
             MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
                 if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
                 if (gestured) noteTouch()
             }
-            MotionEvent.ACTION_UP -> if (!gestured && !tapAt(event.x, event.y)) onTapOutside?.invoke()
-            MotionEvent.ACTION_CANCEL -> gestured = false
+            MotionEvent.ACTION_UP -> {
+                velocityTracker?.addMovement(event)
+                if (gestured) swipe(event.x - downX, event.y - downY)
+                else if (!tapAt(event.x, event.y)) onTapOutside?.invoke()
+                velocityTracker?.recycle(); velocityTracker = null
+            }
+            MotionEvent.ACTION_CANCEL -> { gestured = false; velocityTracker?.recycle(); velocityTracker = null }
         }
         super.dispatchTouchEvent(event)
         return true
+    }
+
+    /** A fling: travel well past the slop with real fling velocity behind it, one axis clearly
+     *  dominant. Sideways swipes move between the states, mirroring where the zones sit: from
+     *  the clock, right opens the calendar on its left and left opens the board on its right;
+     *  from a wing, the opposite swipe settles back to the clock. A wing's own vertical drags
+     *  stay its scroll — the one vertical gesture is an upward fling that starts on the clock
+     *  zone, which opens the chat exactly like the pill. Like taps on the zones, swipes change
+     *  nothing while the device is locked, and a swipe never ends the screen saver: only a tap
+     *  outside the zones does that. */
+    private fun swipe(dx: Float, dy: Float) {
+        val tracker = velocityTracker ?: return
+        tracker.computeCurrentVelocity(1000)
+        val minFling = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
+        val travel = context.dp(48).toFloat()
+        if (Hardware.isLocked(context)) return
+        if (abs(dx) > abs(dy) && abs(dx) > travel && abs(tracker.xVelocity) > minFling) {
+            when (focus) {
+                Focus.CLOCK -> setFocus(if (dx > 0) Focus.CALENDAR else Focus.BOARD)
+                Focus.CALENDAR -> if (dx < 0) setFocus(Focus.CLOCK)
+                Focus.BOARD -> if (dx > 0) setFocus(Focus.CLOCK)
+            }
+        } else if (abs(dy) > abs(dx) && abs(dy) > travel && abs(tracker.yVelocity) > minFling && dy < 0) {
+            val px = downX - wanderX; val py = downY - wanderY
+            if (clockRect.contains(px, py)) { noteTouch(); openChat() }
+        }
     }
 
     private fun openChat() {
