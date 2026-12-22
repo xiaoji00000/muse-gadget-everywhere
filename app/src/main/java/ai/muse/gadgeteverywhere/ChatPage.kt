@@ -12,6 +12,7 @@ import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -284,8 +285,9 @@ object ChatModel {
 
 /** The Chat page of the control screen. Views are rebuilt per visit; state is in [ChatModel].
  *  In [standalone] mode the same page fills its own activity (ChatActivity): no presence strip,
- *  the secondary actions hide behind a "+" beside the composer, and a tap on the empty part of
- *  the message list leaves the screen — the native-chat shape the standby pill opens. */
+ *  the secondary actions hide behind a "+" beside the composer, the composer itself is
+ *  hold-to-talk, and a tap on the empty part of the message list leaves the screen — the
+ *  native-chat shape the standby pill opens. */
 class ChatPage(private val activity: Activity, private val standalone: Boolean = false) {
     private val model = ChatModel
     private var container: LinearLayout? = null
@@ -321,6 +323,10 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     private var audio: android.media.AudioManager? = null
     private var shownMic: Boolean? = null
     private var recorder: VoiceNoteRecorder? = null
+    /** Hold-to-talk on the composer (standalone only): the finger is still down on the text
+     *  box, and the recording running (or starting) belongs to that press, not to the button. */
+    private var voiceHeld = false
+    private var holdToTalk = false
     private var recordButton: Button? = null
     private var dictateButton: Button? = null
     /** This page opened the speech screen, or is about to. */
@@ -501,6 +507,27 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
         })
+        if (standalone) {
+            // Hold-to-talk: the text box is the voice button. A long press starts the same
+            // recording the voice button starts (no second recording path), and lifting the
+            // finger stops and sends; the recording row's Stop / Cancel stay as the fallback.
+            // The long press is consumed, so no selection handles or paste menu fight it, and
+            // a plain tap still just focuses the box. The touch listener only observes.
+            input.setOnLongClickListener {
+                if (shownMic != true) return@setOnLongClickListener false
+                holdToTalk = true
+                voiceHeld = true
+                startRecording()
+                true
+            }
+            input.setOnTouchListener { _, event ->
+                if (voiceHeld && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                    voiceHeld = false
+                    if (recorder != null) finishRecording(send = true) else holdToTalk = false
+                }
+                false
+            }
+        }
         val send = Ui.primaryButton(activity, activity.getString(R.string.chat_send)).apply { tag = "chat_send"; setOnClickListener { submit() } }
         sendButton = send
         attachButton = Ui.secondaryButton(activity, activity.getString(R.string.chat_attach)).apply { tag = "chat_attach"; setOnClickListener { pickImage() } }
@@ -717,7 +744,12 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         if (!micGrantedNow()) { requestMic(activity); return }
         WakeWord.pause(WakeWord.VOICE_NOTE) { free ->
             if (recorder != null) return@pause   // a second tap
-            if (free && !model.busy && callFree() && record()) return@pause
+            if (free && !model.busy && callFree() && record()) {
+                // Hold-to-talk, with the finger already up while the microphone was being
+                // freed: the press is over, so the note ends (and sends) at once.
+                if (holdToTalk && !voiceHeld) activity.runOnUiThread { if (recorder != null) finishRecording(send = true) }
+                return@pause
+            }
             WakeWord.resume(WakeWord.VOICE_NOTE)
             showImageNote(activity.getString(R.string.chat_voice_mic_failed))
         }
@@ -740,12 +772,17 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
 
     /** The permission dialog answered; a grant starts the recording the user asked for. */
     fun onMicPermission(granted: Boolean) {
-        if (granted) startRecording() else showImageNote(activity.getString(R.string.chat_voice_permission))
+        if (!granted) { showImageNote(activity.getString(R.string.chat_voice_permission)); return }
+        // A hold-to-talk press ended at the permission dialog (the finger had to lift to answer
+        // it): do not start a recording nobody is holding any more. The next hold records.
+        if (holdToTalk && !voiceHeld) { holdToTalk = false; return }
+        startRecording()
     }
 
     private fun finishRecording(send: Boolean) {
         val r = recorder ?: return
         recorder = null
+        holdToTalk = false; voiceHeld = false
         val seconds = ((r.elapsedMs + 500) / 1000).toInt().coerceAtLeast(1)
         val wav = if (send) r.stop() else { r.cancel(); null }
         WakeWord.resume(WakeWord.VOICE_NOTE)
@@ -764,6 +801,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     fun cancelRecording() {
         val r = recorder
         recorder = null
+        holdToTalk = false; voiceHeld = false
         r?.cancel()
         WakeWord.resume(WakeWord.VOICE_NOTE)
         if (r == null) return
