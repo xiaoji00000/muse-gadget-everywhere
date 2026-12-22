@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The reader's own bubble in the standalone reading column: Mumu aqua fill,
+     dark ink, the corner toward the sender kept tighter, like a tail. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/mumu_aqua" />
+    <corners
+        android:radius="20dp"
+        android:bottomRightRadius="6dp" />
+</shape>

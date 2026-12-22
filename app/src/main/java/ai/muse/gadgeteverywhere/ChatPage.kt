@@ -2,7 +2,10 @@ package ai.muse.gadgeteverywhere
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -448,6 +451,9 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         container = list
+        // The reading column breathes more than the control page's list: the blocks stand
+        // further apart, and the type below is larger.
+        if (standalone) list.setPadding(activity.dp(10), activity.dp(14), activity.dp(10), activity.dp(10))
         // The messages get their own scroll area, weighted between the header and the composer:
         // the activity's page scroller hands the chat the full viewport height (it fills the
         // viewport when the content is shorter), so the composer stays pinned below.
@@ -682,7 +688,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         model.historyNote?.let { list.addView(note(it).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) }) }
         if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) })
         val maxBubble = bubbleMaxWidth()
-        model.lines.forEach { line -> list.addView(bubbleRow(line, maxBubble)) }
+        model.lines.forEach { line -> list.addView(if (standalone) readingRow(line, maxBubble) else bubbleRow(line, maxBubble)) }
         updateSend()
         recordButton?.isEnabled = !model.busy && callFree()
         updateImageLabel()
@@ -726,10 +732,16 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     }
 
     /** Bubbles cap at about three quarters of the chat column. Inside ControlActivity the
-     *  column is what's left of the sidebar and margins; the standalone screen is all column. */
+     *  column is what's left of the sidebar and margins. On the standalone screen the column
+     *  is the reading column ChatActivity centres — 60% of a wide screen — and the reader's
+     *  own bubbles cap at four fifths of it, so the two stay in step. */
     private fun bubbleMaxWidth(): Int {
         val widthDp = activity.resources.configuration.screenWidthDp
-        val chromeDp = if (!standalone && widthDp >= 840) 180 + 32 + 80 else 32
+        if (standalone) {
+            val columnDp = if (widthDp >= 600) (widthDp * 0.60f).toInt() else widthDp - 32
+            return activity.dp((columnDp * 0.80f).toInt().coerceAtLeast(120))
+        }
+        val chromeDp = if (widthDp >= 840) 180 + 32 + 80 else 32
         return activity.dp(((widthDp - chromeDp) * 0.78).toInt().coerceAtLeast(120))
     }
 
@@ -755,6 +767,92 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         }
         row.addView(bubble)
         return row
+    }
+
+    /** One message in the reading column (standalone only). Muse's words are bare text at
+     *  reading size with an aqua dot for a marker — no bubble to narrow the line, so a long
+     *  reply reads like a page; the reader's own words keep a bubble, aqua with dark ink, at
+     *  the same size. A reply that has not started (nothing streamed yet) and a failure are
+     *  small notes standing in the same column, so the layout never jumps: the note grows
+     *  into the body where it stands. */
+    private fun readingRow(line: Line, maxWidth: Int): View {
+        if (line.mine) return readingBubble(line, maxWidth)
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(12); bottomMargin = activity.dp(12) }
+        }
+        row.addView(View(activity).apply {
+            setBackgroundResource(R.drawable.dot_aqua)
+            layoutParams = LinearLayout.LayoutParams(activity.dp(9), activity.dp(9)).apply { topMargin = activity.dp(10); marginEnd = activity.dp(12) }
+        })
+        val note = line.failed || (line.pending && line.parts.isEmpty())
+        val body = Ui.bodyText(activity, if (note) 14f else 20f).apply {
+            text = line.text
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            if (note) {
+                setLineSpacing(0f, 1.3f)
+                setTextColor(activity.getColor(if (line.failed) R.color.bad else R.color.ink_dim))
+            } else {
+                setLineSpacing(0f, 1.45f)
+                setTextColor(activity.getColor(R.color.ink))
+            }
+        }
+        row.addView(body)
+        return row
+    }
+
+    /** The reader's own message in the reading column: the aqua bubble. A voice note shows
+     *  its waveform and its length at the same scale, instead of the bare text line. */
+    private fun readingBubble(line: Line, maxWidth: Int): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(6); bottomMargin = activity.dp(6) }
+        }
+        val seconds = voiceSeconds(line.text)
+        if (seconds == null) {
+            row.addView(Ui.bodyText(activity, 20f).apply {
+                text = line.text
+                setBackgroundResource(R.drawable.bubble_mine_aqua)
+                setPadding(activity.dp(16), activity.dp(11), activity.dp(16), activity.dp(11))
+                this.maxWidth = maxWidth
+                setLineSpacing(0f, 1.3f)
+                setTextColor(activity.getColor(R.color.mumu_ink))
+                contentDescription = activity.getString(R.string.chat_you, line.text)
+            })
+            return row
+        }
+        val bubble = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bubble_mine_aqua)
+            setPadding(activity.dp(16), activity.dp(11), activity.dp(16), activity.dp(11))
+            contentDescription = activity.getString(R.string.chat_you, line.text)
+        }
+        bubble.addView(WaveBars(activity, activity.getColor(R.color.mumu_ink), seconds).apply {
+            layoutParams = LinearLayout.LayoutParams(activity.dp(108), activity.dp(26)).apply { marginEnd = activity.dp(12) }
+        })
+        bubble.addView(Ui.bodyText(activity, 20f).apply {
+            text = line.text
+            setTextColor(activity.getColor(R.color.mumu_ink))
+        })
+        row.addView(bubble)
+        return row
+    }
+
+    /** The seconds in a voice note's line, or null when the line is not one. The line's text
+     *  is the chat_voice_line format filled in, so the probe is the same format carrying a
+     *  sentinel number: whatever stands around the number is the wording, in any language. */
+    private fun voiceSeconds(text: String): Int? {
+        val probe = activity.getString(R.string.chat_voice_line, 424242)
+        val marker = "424242"
+        val at = probe.indexOf(marker)
+        if (at < 0) return null
+        val prefix = probe.substring(0, at)
+        val suffix = probe.substring(at + marker.length)
+        if (text.length <= prefix.length + suffix.length || !text.startsWith(prefix) || !text.endsWith(suffix)) return null
+        return text.substring(prefix.length, text.length - suffix.length).trim().toIntOrNull()
     }
 
     /** Tap to start; the button row changes to Stop and send / Cancel. Needs the microphone permission, and Hey Muse to let go of the microphone. */
@@ -900,5 +998,28 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     private fun showImageNote(text: String) = ChatModel.showImageNote(text)
     internal fun updateImageLabel() {
         imageLabel?.let { it.text = model.imageNote.orEmpty(); it.visibility = if (model.imageNote.isNullOrEmpty()) View.GONE else View.VISIBLE }
+    }
+}
+
+/** A voice note's waveform as a row of bars, drawn in the reading column's bubble. The bar
+ *  heights are a fixed pattern seeded by the note's length — a picture of a waveform, never
+ *  the sound itself (a line of the conversation carries no samples). */
+private class WaveBars(context: Context, color: Int, seconds: Int) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val bars = FloatArray(18) { i -> (0.30 + 0.70 * Math.abs(Math.sin((i * 7 + seconds * 3) * 1.7))).toFloat() }
+
+    override fun onDraw(canvas: Canvas) {
+        val step = width.toFloat() / bars.size
+        paint.strokeWidth = step * 0.42f
+        val mid = height / 2f
+        for (i in bars.indices) {
+            val half = bars[i] * height * 0.46f
+            val x = step * i + step / 2f
+            canvas.drawLine(x, mid - half, x, mid + half, paint)
+        }
     }
 }
