@@ -419,5 +419,13 @@
     <string name="standby_next">Next alarm: %1$s</string>
     <string name="standby_call">On a call with Muse: the microphone is on</string>
     <string name="standby_open">Standby screen</string>
+    <string name="standby_pill_prompt">Tap here to talk to Muse</string>
+    <string name="standby_cal_none">Nothing else today</string>
+    <string name="standby_cal_no_permission">Calendar is not allowed</string>
+    <string name="standby_cal_tomorrow">Tomorrow: %1$s</string>
+    <string name="standby_more">+%1$d more</string>
+    <string name="standby_all_day">All day</string>
+    <string name="standby_board">Board</string>
+    <string name="standby_week">Week %1$d</string>
     <string name="standby_no_card">Don\'t keep Muse\'s last card on the standby screen</string>
 </resources>

@@ -1,25 +1,36 @@
 package ai.muse.gadgeteverywhere
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.service.dreams.DreamService
 import android.text.TextUtils
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextClock
 import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.Locale
 
 /** Muse's latest card, for the standby screen. Only in memory: it may be private, and after a restart it is old news. Main thread. */
@@ -47,99 +58,442 @@ object LastCard {
     }
 }
 
-/** Clock, date, next alarm, connection and Muse's latest card on black. It wanders a little every minute, so that nothing burns into the display. */
-class StandbyView(context: Context) : FrameLayout(context) {
-    private val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-    private val clock = TextClock(context).apply { setTextColor(context.getColor(R.color.ink)); includeFontPadding = false }
-    private fun line(name: String, size: Float, color: Int, lines: Int) = TextView(context).apply {
-        tag = name; textSize = size; setTextColor(context.getColor(color)); maxLines = lines; ellipsize = TextUtils.TruncateAt.END; setPadding(0, context.dp(4), 0, 0)
+/** Which standby zone holds the emphasis. The chat itself is a separate screen, not a fourth zone here. */
+private enum class Focus { CLOCK, CALENDAR, BOARD }
+
+private enum class Role { PRIMARY, SECONDARY, ACCENT }
+
+private class ZoneLine(val view: TextView, val fullSp: Float, val dimSp: Float, val role: Role, val detail: Boolean = false)
+
+private class Zone(val container: LinearLayout) {
+    val lines = mutableListOf<ZoneLine>()
+    fun clear() { container.removeAllViews(); lines.clear() }
+}
+
+private const val DAY_MS = 86_400_000L
+
+/**
+ * The standby screen as four zones on one black screen: calendar on the left, the clock in the
+ * middle, a board on the right, and a Muse pill along the bottom. Exactly one zone is emphasised
+ * at a time; the others stay present at a low colour step (a dimmer palette, never alpha or blur),
+ * so the eye always knows where everything lives. Tapping a zone emphasises it, tapping the clock
+ * or the emphasised zone again settles back to the clock, and 60 s without a touch does the same.
+ * The whole arrangement still wanders a little every minute, so that nothing burns into the display.
+ */
+class StandbyView(context: Context) : ViewGroup(context) {
+    private val calendarZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
+    private val clockZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
+    private val boardZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
+    private val zones: Map<Focus, Zone> = mapOf(Focus.CALENDAR to calendarZone, Focus.CLOCK to clockZone, Focus.BOARD to boardZone)
+
+    private val clock = TextClock(context).apply { includeFontPadding = false; gravity = Gravity.CENTER }
+    private val microphone: TextView
+    private val connection: TextView
+
+    private val pill = LinearLayout(context)
+    private val pillBackground = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(context.getColor(R.color.surface))
+        setStroke(context.dp(1), context.getColor(R.color.line))
     }
-    private val alarm = line("standby_alarm", 18f, R.color.ink_dim, 1)
-    private val connection = line("standby_connection", 14f, R.color.ink_dim, 1)
-    /** This hides the notification, and a screen saver also the sign that a TV shows while Hey Muse listens, so an open microphone is told here. */
-    private val microphone = line("standby_microphone", 16f, R.color.accent, 1)
-    private val title = line("standby_title", 20f, R.color.ink, 1)
-    private val body = line("standby_text", 18f, R.color.ink, 4)
+    private val pillDot = View(context)
+    private val pillText = TextView(context)
+
+    /** Role colours as [presence, full, night presence, night full]: de-emphasis swaps the palette step, and night turns the quiet zones dark red. */
+    private val palettes: Map<Role, IntArray> = run {
+        val ink = context.getColor(R.color.ink); val dim = context.getColor(R.color.ink_dim); val accent = context.getColor(R.color.accent)
+        mapOf(
+            Role.PRIMARY to intArrayOf(scaled(ink, 0.42f), ink, Color.rgb(92, 36, 27), scaled(ink, 0.78f)),
+            Role.SECONDARY to intArrayOf(scaled(dim, 0.42f), dim, Color.rgb(64, 27, 22), scaled(dim, 0.8f)),
+            Role.ACCENT to intArrayOf(scaled(accent, 0.45f), accent, Color.rgb(74, 34, 24), scaled(accent, 0.8f)),
+        )
+    }
+    private val evaluator = ArgbEvaluator()
+
+    private var focus = Focus.CLOCK
+    private val emphasis = mutableMapOf(Focus.CLOCK to 1f, Focus.CALENDAR to 0f, Focus.BOARD to 0f)
+    private var animator: ValueAnimator? = null
+    private val idleHandler = Handler(Looper.getMainLooper())
+    private val idleBack = Runnable { setFocus(Focus.CLOCK) }
+
+    private val calRect = RectF(); private val clockRect = RectF(); private val boardRect = RectF(); private val pillRect = RectF()
+    private var wanderX = 0f; private var wanderY = 0f
+    private var shortSide = 0
+
+    private var calendarState: CalendarState = CalendarState.NoPermission
+    private var calendarLoadedAt = Long.MIN_VALUE
+    private var calendarSignature = ""
+    private var boardSignature = ""
+    private var seenCard: LastCard.Card? = null
+
     private val observer: () -> Unit = { refresh() }
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
 
     init {
-        setBackgroundColor(android.graphics.Color.BLACK)
+        setBackgroundColor(Color.BLACK)
+        clockZone.container.addView(clock)
         val date = TextClock(context).apply {
             val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
             format12Hour = pattern; format24Hour = pattern
-            textSize = 20f; setTextColor(context.getColor(R.color.ink_dim))
+            includeFontPadding = false; gravity = Gravity.CENTER
         }
-        for (view in listOf(clock, date, alarm, microphone, title, body, connection)) column.addView(view)
-        title.setPadding(0, context.dp(20), 0, 0)
-        addView(column, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        clockZone.lines += ZoneLine(date, 20f, 15f, Role.SECONDARY)
+        clockZone.container.addView(date)
+        microphone = addLine(clockZone, 16f, 13f, Role.ACCENT)
+        connection = addLine(clockZone, 14f, 11f, Role.SECONDARY)
+        pill.orientation = LinearLayout.HORIZONTAL
+        pill.gravity = Gravity.CENTER_VERTICAL
+        pill.background = pillBackground
+        pill.setPadding(context.dp(16), 0, context.dp(16), 0)
+        pillDot.background = dot(scaled(context.getColor(R.color.ink_dim), 0.5f))
+        pill.addView(pillDot, LinearLayout.LayoutParams(context.dp(10), context.dp(10)).apply { marginEnd = context.dp(10) })
+        pillText.maxLines = 1; pillText.ellipsize = TextUtils.TruncateAt.END; pillText.textSize = 15f; pillText.includeFontPadding = false
+        pill.addView(pillText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pill.addView(TextView(context).apply { text = "›"; textSize = 18f; setTextColor(context.getColor(R.color.ink_dim)); includeFontPadding = false })
+        for (zone in zones.values) addView(zone.container)
+        addView(pill)
+        rebuildCalendar()
+        rebuildBoard(locked = false)
+        applyEmphasis()
+        applyVisibility()
     }
 
-    /** At most three quarters of the width, so that it has somewhere to go, and as many lines of the card as the height allows. */
+    private fun addLine(zone: Zone, fullSp: Float, dimSp: Float, role: Role, maxLines: Int = 1, detail: Boolean = false): TextView {
+        val view = TextView(context).apply {
+            this.maxLines = maxLines; ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            setPadding(0, context.dp(2), 0, 0)
+        }
+        zone.container.addView(view)
+        zone.lines += ZoneLine(view, fullSp, dimSp, role, detail)
+        return view
+    }
+
+    private fun dot(color: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec); val h = MeasureSpec.getSize(heightMeasureSpec)
-        val side = minOf(w, h) * 0.2f
-        if (clock.textSize != side) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, side)
-        for (lines in 4 downTo 1) {
-            if (body.maxLines != lines) body.maxLines = lines
-            column.measure(MeasureSpec.makeMeasureSpec(w * 3 / 4, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            if (column.measuredHeight <= h - 2 * context.dp(EDGE_DP)) break
-        }
         setMeasuredDimension(w, h)
+        shortSide = minOf(w, h)
+        computeRects(w, h)
+        measureZone(calendarZone.container, calRect)
+        measureZone(clockZone.container, clockRect)
+        measureZone(boardZone.container, boardRect)
+        measureZone(pill, pillRect)
+    }
+
+    private fun measureZone(view: View, rect: RectF) {
+        view.measure(
+            MeasureSpec.makeMeasureSpec((rect.right - rect.left).toInt(), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec((rect.bottom - rect.top).toInt(), MeasureSpec.EXACTLY),
+        )
+    }
+
+    /** Zone shares of the content area. The emphasised wing grows to 44% and borrows its width
+     *  from the clock alone; the other wing never moves. Portrait stacks the same shares instead. */
+    private fun computeRects(w: Int, h: Int) {
+        if (w == 0 || h == 0) return
+        val edge = context.dp(EDGE_DP)
+        val travelX = maxOf(context.dp(10), w / 40); val travelY = maxOf(context.dp(10), h / 40)
+        val areaW = (w - 2 * edge - travelX).toFloat(); val areaH = (h - 2 * edge - travelY).toFloat()
+        val left = edge.toFloat(); val top = edge.toFloat()
+        val pillH = minOf(w, h) * 0.11f
+        val pillW = areaW * 0.46f
+        val pillBottom = areaH * 0.04f
+        val zonesH = areaH - pillH - pillBottom - context.dp(8)
+        pillRect.set(left + (areaW - pillW) / 2f, top + areaH - pillBottom - pillH, left + (areaW + pillW) / 2f, top + areaH - pillBottom)
+        pillBackground.cornerRadius = pillH / 2f
+        if (w >= h) {
+            val calW = areaW * lerp(0.22f, 0.44f, emphasis.getValue(Focus.CALENDAR))
+            val boardW = areaW * lerp(0.28f, 0.44f, emphasis.getValue(Focus.BOARD))
+            val clockW = areaW - calW - boardW
+            calRect.set(left, top, left + calW, top + zonesH)
+            clockRect.set(left + calW, top, left + calW + clockW, top + zonesH)
+            boardRect.set(left + calW + clockW, top, left + areaW, top + zonesH)
+        } else {
+            val calH = zonesH * 0.22f; val boardH = zonesH * 0.28f; val clockH = zonesH - calH - boardH
+            calRect.set(left, top, left + areaW, top + calH)
+            clockRect.set(left, top + calH, left + areaW, top + calH + clockH)
+            boardRect.set(left, top + calH + clockH, left + areaW, top + zonesH)
+        }
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
+        layoutChild(calendarZone.container, calRect)
+        layoutChild(clockZone.container, clockRect)
+        layoutChild(boardZone.container, boardRect)
+        layoutChild(pill, pillRect)
         place()
     }
 
+    private fun layoutChild(view: View, rect: RectF) {
+        view.layout(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
+    }
+
     override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run() }
-    override fun onDetachedFromWindow() { removeCallbacks(tick); WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow() }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(tick); idleHandler.removeCallbacks(idleBack); animator?.cancel()
+        WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow()
+    }
 
     internal fun refresh() {
+        val locked = Hardware.isLocked(context)   // as a screen saver it also shows then, to anybody
         fun set(view: TextView, text: String?) {
             if (view.text.toString() != text.orEmpty()) view.text = text.orEmpty()
-            view.visibility = if (text.isNullOrEmpty()) View.GONE else View.VISIBLE
         }
-        val locked = Hardware.isLocked(context)   // as a screen saver it also shows then, to anybody
-        set(alarm, Alarms.next(context)?.let {
-            val time = DateUtils.formatDateTime(context, it.at, DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_WEEKDAY or DateUtils.FORMAT_ABBREV_WEEKDAY)
-            context.getString(R.string.standby_next, listOf(time, if (locked) "" else it.label).filter { part -> part.isNotEmpty() }.joinToString(" · "))
-        })
         set(connection, context.getString(GadgetService.stateLabel(DeviceBridge.current?.connection?.optString("state") ?: GadgetService.lastState)))
         set(microphone, when {
             CallSession.isLive() -> context.getString(R.string.standby_call)
             WakeWord.sign() == WakeWord.Sign.LISTENING -> context.getString(R.string.wake_listening)
             else -> null
         })
-        val card = if (locked) null else LastCard.current(context)
-        set(title, card?.title); set(body, card?.text)
+        refreshCalendar()
+        refreshBoard(locked)
+        refreshPill(locked)
+        applyEmphasis()
+        applyVisibility()
         place()
     }
 
+    private fun refreshCalendar() {
+        val now = SystemClock.elapsedRealtime()
+        if (calendarLoadedAt == Long.MIN_VALUE || now - calendarLoadedAt > 60_000) {
+            calendarLoadedAt = now
+            calendarState = CalendarReader.load(context)
+        }
+        val signature = when (val state = calendarState) {
+            CalendarState.NoPermission -> "none"
+            is CalendarState.Loaded -> state.events.joinToString("|") { "${it.begin}:${it.end}:${it.title}" }
+        }
+        if (signature != calendarSignature) { calendarSignature = signature; rebuildCalendar(); applyEmphasis(); applyVisibility() }
+    }
+
+    private fun timeLabel(event: StandbyEvent): String =
+        if (event.allDay) context.getString(R.string.standby_all_day)
+        else DateUtils.formatDateTime(context, event.begin, DateUtils.FORMAT_SHOW_TIME)
+
+    private fun rebuildCalendar() {
+        calendarZone.clear()
+        val header = addLine(calendarZone, 17f, 13f, Role.SECONDARY)
+        header.text = DateUtils.formatDateTime(context, System.currentTimeMillis(), DateUtils.FORMAT_SHOW_WEEKDAY or DateUtils.FORMAT_SHOW_DATE)
+        when (val state = calendarState) {
+            CalendarState.NoPermission -> addLine(calendarZone, 15f, 12f, Role.PRIMARY).text = context.getString(R.string.standby_cal_no_permission)
+            is CalendarState.Loaded -> {
+                val now = System.currentTimeMillis()
+                val todayStart = CalendarReader.todayStart(now)
+                val tomorrowStart = todayStart + DAY_MS
+                val events = state.events
+                val next = events.firstOrNull { it.end > now && it.begin < tomorrowStart }
+                val tomorrowFirst = events.firstOrNull { it.begin >= tomorrowStart }
+                if (next != null) {
+                    addLine(calendarZone, 18f, 14f, Role.PRIMARY, maxLines = 2).text = "${timeLabel(next)} ${next.title}"
+                    if (next.location.isNotEmpty()) addLine(calendarZone, 13f, 11f, Role.SECONDARY).text = next.location
+                } else {
+                    addLine(calendarZone, 15f, 12f, Role.PRIMARY).text = context.getString(R.string.standby_cal_none)
+                    if (tomorrowFirst != null) {
+                        addLine(calendarZone, 14f, 12f, Role.SECONDARY).text =
+                            context.getString(R.string.standby_cal_tomorrow, "${timeLabel(tomorrowFirst)} ${tomorrowFirst.title}")
+                    }
+                }
+                // The emphasised state opens the whole of today's timeline, past items struck through.
+                val today = events.filter { it.begin < tomorrowStart }
+                val shown = today.take(MAX_TIMELINE)
+                for (event in shown) {
+                    val line = addLine(calendarZone, 15f, 12f, if (event.end <= now) Role.SECONDARY else Role.PRIMARY, detail = true)
+                    line.text = "${timeLabel(event)} ${event.title}"
+                    if (event.end <= now) line.paintFlags = line.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                }
+                if (today.size > shown.size) {
+                    addLine(calendarZone, 13f, 11f, Role.SECONDARY, detail = true).text =
+                        context.getString(R.string.standby_more, today.size - shown.size)
+                }
+                if (next != null && tomorrowFirst != null) {
+                    addLine(calendarZone, 14f, 12f, Role.SECONDARY, detail = true).text =
+                        context.getString(R.string.standby_cal_tomorrow, "${timeLabel(tomorrowFirst)} ${tomorrowFirst.title}")
+                }
+            }
+        }
+    }
+
+    private fun refreshBoard(locked: Boolean) {
+        val alarm = Alarms.next(context)
+        val signature = listOf(
+            alarm?.at?.toString().orEmpty(), alarm?.label.orEmpty(), locked.toString(),
+            Calendar.getInstance().get(Calendar.WEEK_OF_YEAR).toString(),
+            EmptyBoardData.countdowns(context).joinToString(), EmptyBoardData.progress(context).joinToString(),
+        ).joinToString("|")
+        if (signature != boardSignature) { boardSignature = signature; rebuildBoard(locked); applyEmphasis(); applyVisibility() }
+    }
+
+    private fun rebuildBoard(locked: Boolean) {
+        boardZone.clear()
+        addLine(boardZone, 13f, 11f, Role.SECONDARY).text = context.getString(R.string.standby_board)
+        val lines = mutableListOf<Pair<String, Role>>()
+        // External lines first (empty until the board data channel lands), then what the device knows.
+        EmptyBoardData.countdowns(context).forEach { lines += it to Role.PRIMARY }
+        EmptyBoardData.progress(context).forEach { lines += it to Role.SECONDARY }
+        Alarms.next(context)?.let {
+            val time = DateUtils.formatDateTime(context, it.at, DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_WEEKDAY or DateUtils.FORMAT_ABBREV_WEEKDAY)
+            lines += context.getString(R.string.standby_next, listOf(time, if (locked) "" else it.label).filter { part -> part.isNotEmpty() }.joinToString(" · ")) to Role.PRIMARY
+        }
+        lines += context.getString(R.string.standby_week, Calendar.getInstance().get(Calendar.WEEK_OF_YEAR)) to Role.SECONDARY
+        lines.forEachIndexed { index, (text, role) ->
+            addLine(boardZone, 17f, 13f, role, maxLines = 2, detail = index >= SUMMARY_LINES).text = text
+        }
+    }
+
+    private fun refreshPill(locked: Boolean) {
+        val card = if (locked) null else LastCard.current(context)
+        if (card == null) seenCard = null
+        val unread = card != null && card !== seenCard
+        pillText.text = when {
+            locked || card == null -> context.getString(R.string.standby_pill_prompt)
+            else -> card.text.ifEmpty { card.title }.replace('\n', ' ').trim()
+                .ifEmpty { context.getString(R.string.standby_pill_prompt) }
+        }
+        pillText.setTextColor(colorFor(Role.PRIMARY, 0.55f, isNight()))
+        pillDot.background = dot(
+            if (unread) context.getColor(R.color.accent) else scaled(context.getColor(R.color.ink_dim), 0.5f)
+        )
+    }
+
+    /** A tap somewhere on the screen, in this view's coordinates. True when it landed on a zone or the pill. */
+    internal fun tapAt(x: Float, y: Float): Boolean {
+        val px = x - wanderX; val py = y - wanderY
+        if (pillRect.contains(px, py)) { noteTouch(); openChat(); return true }
+        if (Hardware.isLocked(context)) return false   // locked: summaries only, details wait for the system unlock
+        return when {
+            calRect.contains(px, py) -> {
+                (context as? Activity)?.let { CalendarReader.request(it) }
+                setFocus(if (focus == Focus.CALENDAR) Focus.CLOCK else Focus.CALENDAR); true
+            }
+            boardRect.contains(px, py) -> { setFocus(if (focus == Focus.BOARD) Focus.CLOCK else Focus.BOARD); true }
+            clockRect.contains(px, py) -> { setFocus(Focus.CLOCK); true }
+            else -> false
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) noteTouch()
+        if (event.actionMasked == MotionEvent.ACTION_UP) tapAt(event.x, event.y)
+        return true
+    }
+
+    private fun openChat() {
+        seenCard = LastCard.current(context)
+        // The chat is ControlActivity's sixth page; the existing "page" extra opens it directly.
+        context.startActivity(
+            Intent(context, ControlActivity::class.java).putExtra("page", CHAT_PAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    private fun setFocus(target: Focus) {
+        if (target != focus) {
+            focus = target
+            applyVisibility()   // the content set changes at once; sizes and colours then glide
+            val from = emphasis.toMap()
+            val to = Focus.values().associateWith { if (it == target) 1f else 0f }
+            animator?.cancel()
+            animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 260
+                addUpdateListener { animation ->
+                    val t = animation.animatedValue as Float
+                    for (zone in Focus.values()) emphasis[zone] = lerp(from.getValue(zone), to.getValue(zone), t)
+                    applyEmphasis()
+                    requestLayout()
+                }
+                start()
+            }
+        }
+        resetIdle()
+    }
+
+    private fun noteTouch() { if (focus != Focus.CLOCK) resetIdle() }
+
+    private fun resetIdle() {
+        idleHandler.removeCallbacks(idleBack)
+        if (focus != Focus.CLOCK) idleHandler.postDelayed(idleBack, IDLE_MS)
+    }
+
+    private fun applyVisibility() {
+        for ((zoneFocus, zone) in zones) {
+            for (line in zone.lines) {
+                val wanted = (!line.detail || focus == zoneFocus) && line.view.text.isNotEmpty()
+                line.view.visibility = if (wanted) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
+    private fun applyEmphasis() {
+        val night = isNight()
+        for ((zoneFocus, zone) in zones) {
+            val e = emphasis.getValue(zoneFocus)
+            for (line in zone.lines) {
+                line.view.setTextSize(TypedValue.COMPLEX_UNIT_SP, lerp(line.dimSp, line.fullSp, e))
+                line.view.setTextColor(colorFor(line.role, e, night))
+            }
+        }
+        val clockE = emphasis.getValue(Focus.CLOCK)
+        if (shortSide > 0) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, lerp(shortSide * 0.085f, shortSide * 0.20f, clockE))
+        clock.setTextColor(colorFor(Role.PRIMARY, clockE, night))
+    }
+
+    private fun colorFor(role: Role, e: Float, night: Boolean): Int {
+        val palette = palettes.getValue(role)
+        return evaluator.evaluate(e, if (night) palette[2] else palette[0], if (night) palette[3] else palette[1]) as Int
+    }
+
+    private fun isNight(): Boolean {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return hour >= 23 || hour < 7
+    }
+
     private fun place(minute: Long = System.currentTimeMillis() / 60_000) {
-        val edge = context.dp(EDGE_DP)
-        column.translationX = (edge + wander(minute, 7, width - column.width - 2 * edge)).toFloat()
-        column.translationY = (edge + wander(minute, 11, height - column.height - 2 * edge)).toFloat()
+        if (width == 0 || height == 0) return
+        val travelX = maxOf(context.dp(10), width / 40); val travelY = maxOf(context.dp(10), height / 40)
+        wanderX = wander(minute, 7, travelX).toFloat()
+        wanderY = wander(minute, 11, travelY).toFloat()
+        for (zone in zones.values) { zone.container.translationX = wanderX; zone.container.translationY = wanderY }
+        pill.translationX = wanderX; pill.translationY = wanderY
     }
 
     companion object {
         private const val EDGE_DP = 24
+        private const val IDLE_MS = 60_000L
+        private const val SUMMARY_LINES = 2
+        private const val MAX_TIMELINE = 10
+        private const val CHAT_PAGE = 5
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
             val at = (minute % (2 * steps)).toInt()
             return maxOf(0, room) * (if (at <= steps) at else 2 * steps - at) / steps
         }
+
+        private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+        private fun scaled(color: Int, factor: Float): Int = Color.rgb(
+            (Color.red(color) * factor).toInt(), (Color.green(color) * factor).toInt(), (Color.blue(color) * factor).toInt()
+        )
     }
 }
 
-/** The standby screen from the home page. Any press ends it. */
+/** The standby screen from the home page. A press on a zone works it; a press anywhere else ends it. */
 class StandbyActivity : Activity() {
+    private lateinit var standby: StandbyView
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(StandbyView(this))
+        standby = StandbyView(this)
+        setContentView(standby)
+        CalendarReader.request(this)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CalendarReader.REQUEST_CODE) standby.refresh()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -162,16 +516,19 @@ class StandbyActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) finish()
+        if (event.actionMasked == MotionEvent.ACTION_UP) {
+            if (!standby.tapAt(event.x, event.y)) finish()
+        }
         return true
     }
 }
 
-/** The same as Android's screen saver. */
+/** The same as Android's screen saver. Interactive, so that the zones and the pill can be tapped;
+ *  the system unlock still gates the chat and the detail states when the device is locked. */
 class StandbyDream : DreamService() {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        isInteractive = false
+        isInteractive = true
         isFullscreen = true
         setContentView(StandbyView(this))
     }
