@@ -559,8 +559,8 @@ class ChatPage(private val activity: Activity) {
     internal fun render() {
         val list = container ?: return
         list.removeAllViews()
-        model.historyNote?.let { list.addView(note(it).apply { gravity = Gravity.CENTER }) }
-        if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)).apply { gravity = Gravity.CENTER })
+        model.historyNote?.let { list.addView(note(it).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) }) }
+        if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) })
         val maxBubble = bubbleMaxWidth()
         model.lines.forEach { line -> list.addView(bubbleRow(line, maxBubble)) }
         updateSend()
