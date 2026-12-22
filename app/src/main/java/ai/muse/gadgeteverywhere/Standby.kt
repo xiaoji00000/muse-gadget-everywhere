@@ -5,10 +5,14 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -78,11 +82,51 @@ private class Zone(val root: View, val content: LinearLayout) {
     fun resetScroll() { (root as? ScrollView)?.scrollTo(0, 0) }
 }
 
+/** The dome's background: the top half of an ellipse whose flat side lies on the screen's
+ *  bottom edge — Mumu's silhouette, abstracted to one smooth arc. */
+private class DomeDrawable(color: Int) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val oval = RectF()
+    var color: Int = color
+        set(value) { field = value; invalidateSelf() }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        // The full ellipse is twice the dome's height; only its top half is on screen.
+        oval.set(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.top + 2f * b.height())
+        paint.color = color
+        canvas.drawArc(oval, 180f, 180f, true, paint)
+    }
+
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+    override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter }
+    @Deprecated("Drawable opacity") override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/** A short row of vertical bars: the waveform glyph that sits inside the dome. */
+private class WaveformView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    var color: Int = Color.BLACK
+        set(value) { field = value; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        paint.color = color
+        val unit = width / (2f * BARS.size - 1f)   // a bar and a gap share the same width
+        for ((i, share) in BARS.withIndex()) {
+            val barH = height * share
+            canvas.drawRoundRect(i * 2f * unit, (height - barH) / 2f, i * 2f * unit + unit, (height + barH) / 2f, unit / 2f, unit / 2f, paint)
+        }
+    }
+
+    private companion object { val BARS = floatArrayOf(0.32f, 0.55f, 0.78f, 1f, 0.68f, 0.9f, 0.5f, 0.72f, 1f, 0.6f, 0.84f, 0.44f, 0.28f) }
+}
+
 private const val DAY_MS = 86_400_000L
 
 /**
  * The standby screen as four zones on one black screen: calendar on the left, the clock in the
- * middle, a board on the right, and a Muse pill along the bottom. Exactly one zone is emphasised
+ * middle, a board on the right, and a Mumu dome along the bottom. Exactly one zone is emphasised
  * at a time; the others stay present at a low colour step (a dimmer palette, never alpha or blur),
  * so the eye always knows where everything lives. Tapping a zone emphasises it, tapping the clock
  * or the emphasised zone again settles back to the clock, and 60 s without a touch does the same.
@@ -120,14 +164,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val microphone: TextView
     private val connection: TextView
 
-    private val pill = LinearLayout(context)
-    private val pillBackground = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        setColor(context.getColor(R.color.surface))
-        setStroke(context.dp(1), context.getColor(R.color.line))
-    }
-    private val pillDot = View(context)
-    private val pillText = TextView(context)
+    private val domeBackground = DomeDrawable(context.getColor(R.color.mumu_aqua))
+    private val dome = LinearLayout(context)
+    private val domeWave = WaveformView(context)
+    private val domeDot = View(context)
+    private val domeText = TextView(context)
 
     /** Role colours as [presence, full, night presence, night full]: de-emphasis swaps the palette
      *  step. The confirmed standby design is black and white only, so the steps are greys — presence
@@ -150,7 +191,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val idleHandler = Handler(Looper.getMainLooper())
     private val idleBack = Runnable { setFocus(Focus.CLOCK) }
 
-    private val calRect = RectF(); private val clockRect = RectF(); private val boardRect = RectF(); private val pillRect = RectF()
+    private val calRect = RectF(); private val clockRect = RectF(); private val boardRect = RectF(); private val domeRect = RectF()
     private var wanderX = 0f; private var wanderY = 0f
     private var shortSide = 0
 
@@ -158,7 +199,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var velocityTracker: VelocityTracker? = null
 
-    /** A tap that landed outside every zone and the pill. The hosting activity ends the screen on
+    /** A tap that landed outside every zone and the dome. The hosting activity ends the screen on
      *  it; the screen saver leaves this null and simply stays. Scroll drags never reach it. */
     var onTapOutside: (() -> Unit)? = null
 
@@ -185,17 +226,25 @@ class StandbyView(context: Context) : ViewGroup(context) {
         clockZone.content.addView(date)
         microphone = addLine(clockZone, 16f, 13f, Role.ACCENT)
         connection = addLine(clockZone, 14f, 11f, Role.SECONDARY)
-        pill.orientation = LinearLayout.HORIZONTAL
-        pill.gravity = Gravity.CENTER_VERTICAL
-        pill.background = pillBackground
-        pill.setPadding(context.dp(16), 0, context.dp(16), 0)
-        pillDot.background = dot(scaled(context.getColor(R.color.ink_dim), 0.5f))
-        pill.addView(pillDot, LinearLayout.LayoutParams(context.dp(10), context.dp(10)).apply { marginEnd = context.dp(10) })
-        pillText.maxLines = 1; pillText.ellipsize = TextUtils.TruncateAt.END; pillText.textSize = 15f; pillText.includeFontPadding = false
-        pill.addView(pillText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        pill.addView(TextView(context).apply { text = "›"; textSize = 18f; setTextColor(context.getColor(R.color.ink_dim)); includeFontPadding = false })
+        dome.orientation = LinearLayout.VERTICAL
+        dome.gravity = Gravity.CENTER_HORIZONTAL
+        dome.background = domeBackground
+        dome.setPadding(context.dp(24), context.dp(14), context.dp(24), 0)
+        domeWave.color = context.getColor(R.color.mumu_ink)
+        dome.addView(domeWave, LinearLayout.LayoutParams(context.dp(84), context.dp(24)))
+        val domeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, context.dp(7), 0, 0)
+        }
+        domeDot.background = dot(scaled(context.getColor(R.color.mumu_ink), 0.4f))
+        domeRow.addView(domeDot, LinearLayout.LayoutParams(context.dp(9), context.dp(9)).apply { marginEnd = context.dp(8) })
+        domeText.maxLines = 1; domeText.ellipsize = TextUtils.TruncateAt.END; domeText.textSize = 15f; domeText.includeFontPadding = false
+        domeText.setTextColor(context.getColor(R.color.mumu_ink))
+        domeRow.addView(domeText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        dome.addView(domeRow)
         for (zone in zones.values) addView(zone.root)
-        addView(pill)
+        addView(dome)
         rebuildCalendar()
         rebuildBoard(locked = false)
         applyEmphasis()
@@ -223,7 +272,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         measureZone(calendarZone.root, calRect)
         measureZone(clockZone.root, clockRect)
         measureZone(boardZone.root, boardRect)
-        measureZone(pill, pillRect)
+        measureZone(dome, domeRect)
     }
 
     private fun measureZone(view: View, rect: RectF) {
@@ -238,15 +287,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private fun computeRects(w: Int, h: Int) {
         if (w == 0 || h == 0) return
         val edge = context.dp(EDGE_DP)
-        val travelX = maxOf(context.dp(10), w / 40); val travelY = maxOf(context.dp(10), h / 40)
-        val areaW = (w - 2 * edge - travelX).toFloat(); val areaH = (h - 2 * edge - travelY).toFloat()
+        val travelX = maxOf(context.dp(10), w / 40)
+        val areaW = (w - 2 * edge - travelX).toFloat()
         val left = edge.toFloat(); val top = edge.toFloat()
-        val pillH = minOf(w, h) * 0.11f
-        val pillW = areaW * 0.46f
-        val pillBottom = areaH * 0.04f
-        val zonesH = areaH - pillH - pillBottom - context.dp(8)
-        pillRect.set(left + (areaW - pillW) / 2f, top + areaH - pillBottom - pillH, left + (areaW + pillW) / 2f, top + areaH - pillBottom)
-        pillBackground.cornerRadius = pillH / 2f
+        // The dome: a half-ellipse 58% of the screen wide whose flat side lies on the screen's
+        // bottom edge; the zones end a breath above its arc.
+        val domeW = w * 0.58f
+        val domeH = minOf(w, h) * 0.27f
+        val zonesH = (h - domeH) - top - context.dp(8)
+        domeRect.set((w - domeW) / 2f, h - domeH, (w + domeW) / 2f, h.toFloat())
         if (w >= h) {
             val calW = areaW * lerp(0.22f, 0.44f, emphasis.getValue(Focus.CALENDAR))
             val boardW = areaW * lerp(0.28f, 0.44f, emphasis.getValue(Focus.BOARD))
@@ -266,7 +315,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         layoutChild(calendarZone.root, calRect)
         layoutChild(clockZone.root, clockRect)
         layoutChild(boardZone.root, boardRect)
-        layoutChild(pill, pillRect)
+        layoutChild(dome, domeRect)
         place()
     }
 
@@ -294,7 +343,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         })
         refreshCalendar()
         refreshBoard(locked)
-        refreshPill(locked)
+        refreshDome(locked)
         applyEmphasis()
         applyVisibility()
         place()
@@ -383,25 +432,25 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
     }
 
-    private fun refreshPill(locked: Boolean) {
+    private fun refreshDome(locked: Boolean) {
         val card = if (locked) null else LastCard.current(context)
         if (card == null) seenCard = null
         val unread = card != null && card !== seenCard
-        pillText.text = when {
+        domeText.text = when {
             locked || card == null -> context.getString(R.string.standby_pill_prompt)
             else -> card.text.ifEmpty { card.title }.replace('\n', ' ').trim()
                 .ifEmpty { context.getString(R.string.standby_pill_prompt) }
         }
-        pillText.setTextColor(colorFor(Role.PRIMARY, 0.55f, isNight()))
-        pillDot.background = dot(
-            if (unread) context.getColor(R.color.accent) else scaled(context.getColor(R.color.ink_dim), 0.5f)
-        )
+        // The dome is the screen's one patch of colour; at night it dims a step but stays aqua.
+        domeBackground.color = context.getColor(if (isNight()) R.color.mumu_aqua_night else R.color.mumu_aqua)
+        val ink = context.getColor(R.color.mumu_ink)
+        domeDot.background = dot(if (unread) ink else scaled(ink, 0.4f))
     }
 
-    /** A tap somewhere on the screen, in this view's coordinates. True when it landed on a zone or the pill. */
+    /** A tap somewhere on the screen, in this view's coordinates. True when it landed on a zone or the dome. */
     internal fun tapAt(x: Float, y: Float): Boolean {
         val px = x - wanderX; val py = y - wanderY
-        if (pillRect.contains(px, py)) { noteTouch(); openChat(); return true }
+        if (domeRect.contains(px, py)) { noteTouch(); openChat(); return true }
         if (Hardware.isLocked(context)) return false   // locked: summaries only, details wait for the system unlock
         return when {
             calRect.contains(px, py) -> {
@@ -448,7 +497,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
      *  the clock, right opens the calendar on its left and left opens the board on its right;
      *  from a wing, the opposite swipe settles back to the clock. A wing's own vertical drags
      *  stay its scroll — the one vertical gesture is an upward fling that starts on the clock
-     *  zone, which opens the chat exactly like the pill. Like taps on the zones, swipes change
+     *  zone, which opens the chat exactly like the dome. Like taps on the zones, swipes change
      *  nothing while the device is locked, and a swipe never ends the screen saver: only a tap
      *  outside the zones does that. */
     private fun swipe(dx: Float, dy: Float) {
@@ -471,7 +520,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private fun openChat() {
         seenCard = LastCard.current(context)
-        // The pill opens the conversation's own screen; ControlActivity's chat page stays in
+        // The dome opens the conversation's own screen; ControlActivity's chat page stays in
         // its navigation as the fallback.
         context.startActivity(
             Intent(context, ChatActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -559,7 +608,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         wanderX = wander(minute, 7, travelX).toFloat()
         wanderY = wander(minute, 11, travelY).toFloat()
         for (zone in zones.values) { zone.root.translationX = wanderX; zone.root.translationY = wanderY }
-        pill.translationX = wanderX; pill.translationY = wanderY
+        dome.translationX = wanderX; dome.translationY = wanderY
     }
 
     companion object {
@@ -623,7 +672,7 @@ class StandbyActivity : Activity() {
     override fun dispatchTouchEvent(event: MotionEvent): Boolean = super.dispatchTouchEvent(event)
 }
 
-/** The same as Android's screen saver. Interactive, so that the zones and the pill can be tapped;
+/** The same as Android's screen saver. Interactive, so that the zones and the dome can be tapped;
  *  the system unlock still gates the chat and the detail states when the device is locked. */
 class StandbyDream : DreamService() {
     override fun onAttachedToWindow() {
