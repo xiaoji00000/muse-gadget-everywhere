@@ -7,10 +7,13 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -283,7 +286,9 @@ class ChatPage(private val activity: Activity) {
     private var imageLabel: TextView? = null
     private var sendButton: Button? = null
     private var actionHost: LinearLayout? = null
-    private var fixedButtons: List<Button> = emptyList()
+    private var attachButton: Button? = null
+    private var lastButton: Button? = null
+    private var pageRoot: LinearLayout? = null
     private var audio: android.media.AudioManager? = null
     private var shownMic: Boolean? = null
     private var recorder: VoiceNoteRecorder? = null
@@ -339,12 +344,13 @@ class ChatPage(private val activity: Activity) {
         snapshot()
         audio?.unregisterAudioDeviceCallback(deviceCallback); audio = null
         CallSession.unobserve(callObserver)
-        actionHost = null
-        container = null; scroller = null; field = null; imageLabel = null; sendButton = null; recordButton = null; dictateButton = null; timeLabel = null
+        actionHost = null; pageRoot = null
+        container = null; scroller = null; field = null; imageLabel = null; sendButton = null; attachButton = null; lastButton = null; recordButton = null; dictateButton = null; timeLabel = null
         if (model.page === this) { model.page = null; model.stopLive() }
     }
 
     fun build(content: LinearLayout) {
+        pageRoot = content
         content.addView(Ui.twoToneTitle(activity, activity.getString(R.string.nav_chat), "", 28f).apply { Ui.run { accessibilityHeadingCompat() } })
         content.addView(Ui.bodyText(activity, 15f).apply {
             text = activity.getString(R.string.chat_help); setTextColor(activity.getColor(R.color.ink_dim)); setPadding(0, activity.dp(6), 0, activity.dp(12))
@@ -370,19 +376,33 @@ class ChatPage(private val activity: Activity) {
         }
         scroller = scroll
         content.addView(scroll)
-        val input = Ui.field(activity, activity.getString(R.string.chat_hint), true).apply { setText(model.draft) }
-        field = input
-        content.addView(input)
-        val send = Ui.primaryButton(activity, activity.getString(R.string.chat_send)).apply { tag = "chat_send"; isEnabled = canSend(); setOnClickListener { submit() } }
-        sendButton = send
-        val attach = Ui.secondaryButton(activity, activity.getString(R.string.chat_attach)).apply { tag = "chat_attach"; setOnClickListener { pickImage() } }
-        val last = Ui.secondaryButton(activity, activity.getString(R.string.chat_last_photo)).apply { tag = "chat_last_photo"; setOnClickListener { useLastCameraPhoto() } }
         val host = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         actionHost = host
-        fixedButtons = listOf(send, attach, last)
         content.addView(host)
         imageLabel = Ui.bodyText(activity, 14f).apply { setTextColor(activity.getColor(R.color.ink_dim)); setPadding(0, activity.dp(8), 0, 0) }
         content.addView(imageLabel)
+        // The composer is a bar pinned under the messages: the text box grows, Send sits at its foot.
+        val input = Ui.field(activity, activity.getString(R.string.chat_hint), true).apply { setText(model.draft) }
+        field = input
+        input.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { model.draft = s?.toString().orEmpty(); updateSend() }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        val send = Ui.primaryButton(activity, activity.getString(R.string.chat_send)).apply { tag = "chat_send"; setOnClickListener { submit() } }
+        sendButton = send
+        attachButton = Ui.secondaryButton(activity, activity.getString(R.string.chat_attach)).apply { tag = "chat_attach"; setOnClickListener { pickImage() } }
+        lastButton = Ui.secondaryButton(activity, activity.getString(R.string.chat_last_photo)).apply { tag = "chat_last_photo"; setOnClickListener { useLastCameraPhoto() } }
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+        input.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { topMargin = activity.dp(8) }
+        send.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = activity.dp(8); topMargin = activity.dp(8) }
+        bar.addView(input)
+        bar.addView(send)
+        content.addView(bar)
         updateImageLabel()
         renderActions()
         // The call and dictate buttons follow the microphone: plugging a headset in or out rebuilds the row.
@@ -397,24 +417,41 @@ class ChatPage(private val activity: Activity) {
         ChatModel.startLive()
     }
 
-    /** The button row and, without a microphone, the one-line explanation. D-pad order: text box, Send, Attach, the rest, the list. */
+    /** Send reads as the primary action only when there is something to send (a draft or a photo);
+     *  the enabled rule itself is the one the page always had: never while a reply is awaited,
+     *  a photo is being prepared, or a voice note is being recorded. */
+    private fun updateSend() {
+        val send = sendButton ?: return
+        send.isEnabled = canSend() && recorder == null
+        val hasContent = field?.text?.isNotBlank() == true || model.image != null || model.preparing
+        send.setBackgroundResource(if (hasContent) R.drawable.btn_primary else R.drawable.btn_secondary)
+        send.setTextColor(activity.getColor(if (hasContent) R.color.accent_ink else R.color.ink))
+    }
+
+    /** The extension row beside the composer (photo and voice actions in one scrollable line, never
+     *  a TV-style stack) and, without a microphone, the one-line explanation.
+     *  D-pad order: text box, Send, the row's buttons, the list. */
     private fun renderActions() {
         val host = actionHost ?: return
         val input = field ?: return
         val list = container ?: return
-        val hadFocus = host.findFocus()?.tag
+        val send = sendButton ?: return
+        val hadFocus = pageRoot?.findFocus()?.tag
         shownMic = Hardware.micAvailable(activity)
         timeLabel?.removeCallbacks(ticker)
         if (shownMic != true) recorder?.let { it.cancel(); recorder = null; WakeWord.resume(WakeWord.VOICE_NOTE) }   // the microphone left mid-recording
         host.removeAllViews()
-        val buttons = fixedButtons.toMutableList()
+        val buttons = mutableListOf<Button>()
+        attachButton?.let { buttons.add(it) }
+        lastButton?.let { buttons.add(it) }
         if (model.image != null || model.preparing) {
             buttons.add(Ui.secondaryButton(activity, activity.getString(R.string.chat_remove_photo)).apply { tag = "chat_remove_photo"; setOnClickListener { model.removePhoto() } })
         }
         val mic = shownMic == true
         recordButton = null; dictateButton = null; timeLabel = null
         val recording = mic && recorder != null
-        fixedButtons.forEach { it.isEnabled = !recording && (it !== sendButton || canSend()) }   // no second request while recording
+        buttons.forEach { it.isEnabled = !recording }   // no second request while recording
+        updateSend()
         if (mic && recorder != null) {
             // While recording only the recording controls are added: a call or dictation would fight for the microphone.
             buttons.add(Ui.primaryButton(activity, activity.getString(R.string.chat_voice_stop)).apply { tag = "chat_voice_stop"; setOnClickListener { finishRecording(send = true) } })
@@ -429,21 +466,30 @@ class ChatPage(private val activity: Activity) {
             }.also { recordButton = it })
         }
         buttons.forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
-        host.addView(Ui.actions(activity, *buttons.toTypedArray()))
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.forEachIndexed { index, button ->
+            button.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { if (index > 0) marginStart = activity.dp(8) }
+            row.addView(button)
+        }
+        host.addView(HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(8) }
+            addView(row)
+        })
         if (mic && recorder != null) host.addView(note("").apply {
             tag = "chat_voice_time"; setPadding(0, activity.dp(8), 0, 0)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
             timeLabel = this; ticker.run()
         })
         if (!mic) host.addView(note(activity.getString(R.string.chat_call_needs_mic)).apply { tag = "chat_call_note"; setPadding(0, activity.dp(8), 0, 0) })
-        val order = listOf<View>(input) + buttons + list
+        val order = listOf<View>(input, send) + buttons + list
         order.forEach { it.id = if (it.id == View.NO_ID) View.generateViewId() else it.id }
         order.forEachIndexed { i, view ->
             if (i + 1 < order.size) { view.nextFocusDownId = order[i + 1].id; view.nextFocusForwardId = order[i + 1].id }
         }
-        // The button that had focus may be gone (the microphone left); keep focus inside the row.
-        // Focus goes back to the button that had it, or to the first fixed button when that one is gone.
-        if (hadFocus != null) (buttons.firstOrNull { it.tag == hadFocus } ?: fixedButtons.first()).requestFocus()
+        // The button that had focus may be gone (the microphone left); keep focus inside the page.
+        // Focus goes back to the button that had it, or to Send when that one is gone.
+        if (hadFocus != null) ((listOf(send) + buttons).firstOrNull { it.tag == hadFocus } ?: send).requestFocus()
     }
 
     internal fun render() {
@@ -453,7 +499,7 @@ class ChatPage(private val activity: Activity) {
         if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)).apply { gravity = Gravity.CENTER })
         val maxBubble = bubbleMaxWidth()
         model.lines.forEach { line -> list.addView(bubbleRow(line, maxBubble)) }
-        sendButton?.isEnabled = canSend() && recorder == null
+        updateSend()
         recordButton?.isEnabled = !model.busy && callFree()
         updateImageLabel()
         // Follow the conversation: a streaming reply grows the last bubble, so stay at the bottom.
