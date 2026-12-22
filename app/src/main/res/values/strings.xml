@@ -183,6 +183,8 @@
     <string name="chat_last_photo">用最近的相机照片</string>
     <string name="chat_dictate">听写</string>
     <string name="chat_empty">还没有消息。</string>
+    <string name="chat_new_messages">↓ 有新消息，点这里回到底部</string>
+    <string name="chat_more_actions">更多操作</string>
     <string name="chat_you">你：%1$s</string>
     <string name="chat_answering">Muse 正在回答…</string>
     <string name="chat_no_reply">Muse 没有回复。</string>

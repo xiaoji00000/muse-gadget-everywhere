@@ -282,15 +282,26 @@ object ChatModel {
         preparing = false; photoGen++; fromHistory.clear(); consumed.clear(); historyApplied = ++historyRequests }
 }
 
-/** The Chat page of the control screen. Views are rebuilt per visit; state is in [ChatModel]. */
-class ChatPage(private val activity: Activity) {
+/** The Chat page of the control screen. Views are rebuilt per visit; state is in [ChatModel].
+ *  In [standalone] mode the same page fills its own activity (ChatActivity): no presence strip,
+ *  the secondary actions hide behind a "+" beside the composer, and a tap on the empty part of
+ *  the message list leaves the screen — the native-chat shape the standby pill opens. */
+class ChatPage(private val activity: Activity, private val standalone: Boolean = false) {
     private val model = ChatModel
     private var container: LinearLayout? = null
     private var scroller: ScrollView? = null
+    /** Whether the reader is at (or near) the end of the conversation: renders follow the tail
+     *  only then. Scrolling up to read history parks the view where it is, and the new-message
+     *  hint below the list offers the way back down. */
+    private var followBottom = true
+    private var hintBar: TextView? = null
     private var field: EditText? = null
     private var imageLabel: TextView? = null
     private var sendButton: Button? = null
     private var actionHost: LinearLayout? = null
+    /** Standalone only: the "+" beside the composer, and whether the action row it opens is out. */
+    private var moreButton: Button? = null
+    private var actionsOpen = false
     private var attachButton: Button? = null
     private var lastButton: Button? = null
     private var pageRoot: LinearLayout? = null
@@ -391,6 +402,7 @@ class ChatPage(private val activity: Activity) {
         stripHandler.removeCallbacks(stripTicker)
         stripTime = null; stripNext = null; stripConn = null
         container = null; scroller = null; field = null; imageLabel = null; sendButton = null; attachButton = null; lastButton = null; recordButton = null; dictateButton = null; timeLabel = null
+        hintBar = null; moreButton = null; actionsOpen = false; followBottom = true
         if (model.page === this) { model.page = null; model.stopLive() }
     }
 
@@ -398,26 +410,29 @@ class ChatPage(private val activity: Activity) {
         pageRoot = content
         // A slim presence strip instead of a title block: the time, the next calendar event and
         // the connection state, all dim. It is not a control; tapping it does nothing.
-        val strip = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, activity.dp(2), 0, activity.dp(8))
+        // The standalone screen skips it: standby information lives on the standby screen.
+        if (!standalone) {
+            val strip = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, activity.dp(2), 0, activity.dp(8))
+            }
+            stripTime = Ui.bodyText(activity, 14f).apply { setTextColor(activity.getColor(R.color.ink_dim)) }
+            stripNext = Ui.bodyText(activity, 14f).apply {
+                setTextColor(activity.getColor(R.color.ink_dim))
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(14); marginEnd = activity.dp(14) }
+            }
+            stripConn = Ui.bodyText(activity, 14f)
+            strip.addView(stripTime)
+            strip.addView(stripNext)
+            strip.addView(stripConn)
+            content.addView(strip)
+            refreshStrip(includeCalendar = true)
+            stripHandler.removeCallbacks(stripTicker)
+            stripHandler.postDelayed(stripTicker, STRIP_REFRESH_MS)
         }
-        stripTime = Ui.bodyText(activity, 14f).apply { setTextColor(activity.getColor(R.color.ink_dim)) }
-        stripNext = Ui.bodyText(activity, 14f).apply {
-            setTextColor(activity.getColor(R.color.ink_dim))
-            setSingleLine(true)
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(14); marginEnd = activity.dp(14) }
-        }
-        stripConn = Ui.bodyText(activity, 14f)
-        strip.addView(stripTime)
-        strip.addView(stripNext)
-        strip.addView(stripConn)
-        content.addView(strip)
-        refreshStrip(includeCalendar = true)
-        stripHandler.removeCallbacks(stripTicker)
-        stripHandler.postDelayed(stripTicker, STRIP_REFRESH_MS)
         val list = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             isFocusable = true
@@ -438,9 +453,43 @@ class ChatPage(private val activity: Activity) {
             addView(list)
         }
         scroller = scroll
+        scroll.setOnScrollChangeListener { v, _, scrollY, _, _ ->
+            val child = (v as ScrollView).getChildAt(0)
+            val atBottom = child == null || scrollY + v.height >= child.height - activity.dp(24)
+            followBottom = atBottom
+            if (atBottom) hintBar?.visibility = View.GONE
+        }
         content.addView(scroll)
+        // New messages landing while the reader is up in the history: one quiet line under the
+        // list, never a yank back down. Tapping it rejoins the tail.
+        val hint = Ui.bodyText(activity, 13f).apply {
+            text = activity.getString(R.string.chat_new_messages)
+            setTextColor(activity.getColor(R.color.accent))
+            gravity = Gravity.CENTER
+            setPadding(0, activity.dp(6), 0, activity.dp(2))
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                followBottom = true
+                visibility = View.GONE
+                scroller?.post { scroller?.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+        hintBar = hint
+        content.addView(hint)
+        if (standalone) {
+            // A tap on the empty part of the conversation (not a bubble, not the composer)
+            // leaves for the standby screen, like tapping out of a native chat. The same guard
+            // as the idle return applies: never mid-reply, mid-recording, mid-call, or with a
+            // draft or a photo in hand, so a stray tap can't throw anything away.
+            val leave = View.OnClickListener { if (!idleHeld()) activity.finish() }
+            list.isClickable = true
+            list.setOnClickListener(leave)
+            scroll.setOnClickListener(leave)
+        }
         val host = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         actionHost = host
+        if (standalone) host.visibility = View.GONE   // the secondary actions wait behind "+"
         content.addView(host)
         imageLabel = Ui.bodyText(activity, 14f).apply { setTextColor(activity.getColor(R.color.ink_dim)); setPadding(0, activity.dp(8), 0, 0) }
         content.addView(imageLabel)
@@ -463,6 +512,18 @@ class ChatPage(private val activity: Activity) {
         }
         input.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { topMargin = activity.dp(8) }
         send.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = activity.dp(8); topMargin = activity.dp(8) }
+        if (standalone) {
+            // The one composer row of a native chat: "+", the text box, Send. Everything else
+            // (photos, call, dictation, voice notes) lives behind the "+".
+            val more = Ui.secondaryButton(activity, "+").apply {
+                tag = "chat_more"
+                contentDescription = activity.getString(R.string.chat_more_actions)
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = activity.dp(8); topMargin = activity.dp(8) }
+                setOnClickListener { toggleActions() }
+            }
+            moreButton = more
+            bar.addView(more)
+        }
         bar.addView(input)
         bar.addView(send)
         content.addView(bar)
@@ -478,6 +539,14 @@ class ChatPage(private val activity: Activity) {
         render()
         ChatModel.loadHistory()
         ChatModel.startLive()
+        pokeIdle()
+    }
+
+    /** Standalone: fold the secondary actions away behind "+", or bring them out. */
+    private fun toggleActions() {
+        actionsOpen = !actionsOpen
+        actionHost?.visibility = if (actionsOpen) View.VISIBLE else View.GONE
+        moreButton?.text = if (actionsOpen) "−" else "+"
         pokeIdle()
     }
 
@@ -546,7 +615,7 @@ class ChatPage(private val activity: Activity) {
             timeLabel = this; ticker.run()
         })
         if (!mic) host.addView(note(activity.getString(R.string.chat_call_needs_mic)).apply { tag = "chat_call_note"; setPadding(0, activity.dp(8), 0, 0) })
-        val order = listOf<View>(input, send) + buttons + list
+        val order = listOfNotNull(moreButton) + listOf<View>(input, send) + buttons + list
         order.forEach { it.id = if (it.id == View.NO_ID) View.generateViewId() else it.id }
         order.forEachIndexed { i, view ->
             if (i + 1 < order.size) { view.nextFocusDownId = order[i + 1].id; view.nextFocusForwardId = order[i + 1].id }
@@ -554,6 +623,11 @@ class ChatPage(private val activity: Activity) {
         // The button that had focus may be gone (the microphone left); keep focus inside the page.
         // Focus goes back to the button that had it, or to Send when that one is gone.
         if (hadFocus != null) ((listOf(send) + buttons).firstOrNull { it.tag == hadFocus } ?: send).requestFocus()
+        // Standalone: the rebuilt row stays behind "+" — except mid-recording, when its Stop
+        // and Cancel are the only way out and must be on screen.
+        if (recorder != null) actionsOpen = true
+        host.visibility = if (!standalone || actionsOpen) View.VISIBLE else View.GONE
+        moreButton?.text = if (actionsOpen) "−" else "+"
     }
 
     internal fun render() {
@@ -567,9 +641,16 @@ class ChatPage(private val activity: Activity) {
         recordButton?.isEnabled = !model.busy && callFree()
         updateImageLabel()
         refreshStrip(includeCalendar = false)
-        // Follow the conversation: a streaming reply grows the last bubble, so stay at the bottom.
+        // Follow the conversation while the reader is at the tail: a streaming reply grows the
+        // last bubble, so stay at the bottom. A reader up in the history is left where they are;
+        // the hint under the list says something new has landed.
         val scroll = scroller
-        scroll?.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        if (followBottom) {
+            hintBar?.visibility = View.GONE
+            scroll?.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        } else if (model.lines.isNotEmpty()) {
+            hintBar?.visibility = View.VISIBLE
+        }
     }
 
     /** The strip's three parts. The calendar is only re-read on the slow ticker and at build:
@@ -598,10 +679,11 @@ class ChatPage(private val activity: Activity) {
         }
     }
 
-    /** Bubbles cap at about three quarters of the chat column, mirroring ControlActivity's chrome. */
+    /** Bubbles cap at about three quarters of the chat column. Inside ControlActivity the
+     *  column is what's left of the sidebar and margins; the standalone screen is all column. */
     private fun bubbleMaxWidth(): Int {
         val widthDp = activity.resources.configuration.screenWidthDp
-        val chromeDp = if (widthDp >= 840) 180 + 32 + 80 else 32
+        val chromeDp = if (!standalone && widthDp >= 840) 180 + 32 + 80 else 32
         return activity.dp(((widthDp - chromeDp) * 0.78).toInt().coerceAtLeast(120))
     }
 
@@ -672,6 +754,7 @@ class ChatPage(private val activity: Activity) {
         if (!send) return
         if (wav == null) { showImageNote(activity.getString(R.string.chat_voice_empty)); return }
         if (model.busy) { showImageNote(activity.getString(R.string.chat_voice_busy)); return }
+        followBottom = true   // one's own message always lands at the tail
         model.sendVoice(wav, seconds)
         render()
         if (recordButton?.isEnabled != true) container?.requestFocus()   // the record button waits for the reply
@@ -703,6 +786,7 @@ class ChatPage(private val activity: Activity) {
         if (text.isEmpty() && photo == null) { field?.error = activity.getString(R.string.message_required); field?.requestFocus(); return }
         val message = text.ifEmpty { GadgetApplication.app.getString(R.string.chat_photo_only) }
         field?.setText("")
+        followBottom = true   // one's own message always lands at the tail
         ChatModel.send(message, photo)
         render()
     }
