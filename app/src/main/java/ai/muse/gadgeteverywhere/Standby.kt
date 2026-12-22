@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -112,7 +113,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val boardZone = Zone(scrollable(boardContent), boardContent)
     private val zones: Map<Focus, Zone> = mapOf(Focus.CALENDAR to calendarZone, Focus.CLOCK to clockZone, Focus.BOARD to boardZone)
 
-    private val clock = TextClock(context).apply { includeFontPadding = false; gravity = Gravity.CENTER }
+    private val clock = TextClock(context).apply {
+        includeFontPadding = false; gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-thin", Typeface.NORMAL)   // the design's clock is a hairline white
+    }
     private val microphone: TextView
     private val connection: TextView
 
@@ -125,13 +129,17 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val pillDot = View(context)
     private val pillText = TextView(context)
 
-    /** Role colours as [presence, full, night presence, night full]: de-emphasis swaps the palette step, and night turns the quiet zones dark red. */
+    /** Role colours as [presence, full, night presence, night full]: de-emphasis swaps the palette
+     *  step. The confirmed standby design is black and white only, so the steps are greys — presence
+     *  a dark grey, emphasis white or light grey — and night is the same scale one step darker.
+     *  The screen's one colour is the dome's Mumu aqua, which the accent role (the wake-word / call
+     *  line under the clock) shares. */
     private val palettes: Map<Role, IntArray> = run {
-        val ink = context.getColor(R.color.ink); val dim = context.getColor(R.color.ink_dim); val accent = context.getColor(R.color.accent)
+        val ink = context.getColor(R.color.ink); val dim = context.getColor(R.color.ink_dim); val aqua = context.getColor(R.color.mumu_aqua)
         mapOf(
-            Role.PRIMARY to intArrayOf(scaled(ink, 0.42f), ink, Color.rgb(92, 36, 27), scaled(ink, 0.78f)),
-            Role.SECONDARY to intArrayOf(scaled(dim, 0.42f), dim, Color.rgb(64, 27, 22), scaled(dim, 0.8f)),
-            Role.ACCENT to intArrayOf(scaled(accent, 0.45f), accent, Color.rgb(74, 34, 24), scaled(accent, 0.8f)),
+            Role.PRIMARY to intArrayOf(scaled(ink, 0.40f), ink, scaled(ink, 0.22f), scaled(ink, 0.74f)),
+            Role.SECONDARY to intArrayOf(scaled(dim, 0.40f), dim, scaled(dim, 0.22f), scaled(dim, 0.72f)),
+            Role.ACCENT to intArrayOf(scaled(aqua, 0.45f), aqua, scaled(aqua, 0.25f), scaled(aqua, 0.78f)),
         )
     }
     private val evaluator = ArgbEvaluator()
@@ -170,6 +178,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
             format12Hour = pattern; format24Hour = pattern
             includeFontPadding = false; gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }
         clockZone.lines += ZoneLine(date, 20f, 15f, Role.SECONDARY)

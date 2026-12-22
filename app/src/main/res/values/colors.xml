@@ -11,6 +11,10 @@
     <color name="ink">#F2F3F5</color>
     <color name="ink_dim">#9BA0AE</color>
     <color name="ink_faint">#9BA0AE</color>
+    <!-- Standby dome: Mumu's aqua, the one colour on the standby screen; its night step, and the dark ink read on it. -->
+    <color name="mumu_aqua">#A9DCD8</color>
+    <color name="mumu_aqua_night">#83ABA8</color>
+    <color name="mumu_ink">#17323A</color>
     <color name="ok">#4ADE80</color>
     <color name="warn">#FBBF24</color>
     <color name="bad">#F87171</color>
