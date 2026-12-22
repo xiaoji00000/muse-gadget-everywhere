@@ -7,10 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
@@ -276,6 +278,7 @@ object ChatModel {
 class ChatPage(private val activity: Activity) {
     private val model = ChatModel
     private var container: LinearLayout? = null
+    private var scroller: ScrollView? = null
     private var field: EditText? = null
     private var imageLabel: TextView? = null
     private var sendButton: Button? = null
@@ -337,7 +340,7 @@ class ChatPage(private val activity: Activity) {
         audio?.unregisterAudioDeviceCallback(deviceCallback); audio = null
         CallSession.unobserve(callObserver)
         actionHost = null
-        container = null; field = null; imageLabel = null; sendButton = null; recordButton = null; dictateButton = null; timeLabel = null
+        container = null; scroller = null; field = null; imageLabel = null; sendButton = null; recordButton = null; dictateButton = null; timeLabel = null
         if (model.page === this) { model.page = null; model.stopLive() }
     }
 
@@ -350,13 +353,23 @@ class ChatPage(private val activity: Activity) {
             orientation = LinearLayout.VERTICAL
             isFocusable = true
             tag = "chat_list"
-            setBackgroundResource(R.drawable.list_focus)
             setPadding(activity.dp(8), activity.dp(4), activity.dp(8), activity.dp(4))
             contentDescription = activity.getString(R.string.chat_messages)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         container = list
-        content.addView(list)
+        // The messages get their own scroll area, weighted between the header and the composer:
+        // the activity's page scroller hands the chat the full viewport height (it fills the
+        // viewport when the content is shorter), so the composer stays pinned below.
+        val scroll = ScrollView(activity).apply {
+            setBackgroundResource(R.drawable.list_focus)
+            isFillViewport = true
+            minimumHeight = activity.dp(140)
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            addView(list)
+        }
+        scroller = scroll
+        content.addView(scroll)
         val input = Ui.field(activity, activity.getString(R.string.chat_hint), true).apply { setText(model.draft) }
         field = input
         content.addView(input)
@@ -436,18 +449,47 @@ class ChatPage(private val activity: Activity) {
     internal fun render() {
         val list = container ?: return
         list.removeAllViews()
-        model.historyNote?.let { list.addView(note(it)) }
-        if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)))
-        model.lines.forEach { line ->
-            list.addView(Ui.bodyText(activity, 16f).apply {
-                text = if (line.mine) activity.getString(R.string.chat_you, line.text) else line.text
-                setTextColor(activity.getColor(if (line.failed) R.color.bad else if (line.mine || line.pending) R.color.ink_dim else R.color.ink))
-                setPadding(0, activity.dp(6), 0, activity.dp(6))
-            })
-        }
+        model.historyNote?.let { list.addView(note(it).apply { gravity = Gravity.CENTER }) }
+        if (model.lines.isEmpty() && model.historyNote == null) list.addView(note(activity.getString(R.string.chat_empty)).apply { gravity = Gravity.CENTER })
+        val maxBubble = bubbleMaxWidth()
+        model.lines.forEach { line -> list.addView(bubbleRow(line, maxBubble)) }
         sendButton?.isEnabled = canSend() && recorder == null
         recordButton?.isEnabled = !model.busy && callFree()
         updateImageLabel()
+        // Follow the conversation: a streaming reply grows the last bubble, so stay at the bottom.
+        val scroll = scroller
+        scroll?.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** Bubbles cap at about three quarters of the chat column, mirroring ControlActivity's chrome. */
+    private fun bubbleMaxWidth(): Int {
+        val widthDp = activity.resources.configuration.screenWidthDp
+        val chromeDp = if (widthDp >= 840) 180 + 32 + 80 else 32
+        return activity.dp(((widthDp - chromeDp) * 0.78).toInt().coerceAtLeast(120))
+    }
+
+    /** One message as a bubble: mine hug the right edge in accent, Muse's the left on a card. */
+    private fun bubbleRow(line: Line, maxWidth: Int): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (line.mine) Gravity.END else Gravity.START
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(3); bottomMargin = activity.dp(3) }
+        }
+        val bubble = Ui.bodyText(activity, 16f).apply {
+            text = line.text
+            setBackgroundResource(if (line.mine) R.drawable.bubble_mine else R.drawable.bubble_theirs)
+            setPadding(activity.dp(12), activity.dp(8), activity.dp(12), activity.dp(8))
+            this.maxWidth = maxWidth
+            setTextColor(activity.getColor(when {
+                line.failed -> R.color.bad
+                line.mine -> R.color.accent_ink
+                line.pending -> R.color.ink_dim
+                else -> R.color.ink
+            }))
+            if (line.mine) contentDescription = activity.getString(R.string.chat_you, line.text)
+        }
+        row.addView(bubble)
+        return row
     }
 
     /** Tap to start; the button row changes to Stop and send / Cancel. Needs the microphone permission, and Hey Muse to let go of the microphone. */

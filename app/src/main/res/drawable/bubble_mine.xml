@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Own message bubble: brand accent fill, dark ink, the corner toward the
+     sender kept tighter, like a tail. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/accent" />
+    <corners
+        android:radius="16dp"
+        android:bottomRightRadius="4dp" />
+</shape>
