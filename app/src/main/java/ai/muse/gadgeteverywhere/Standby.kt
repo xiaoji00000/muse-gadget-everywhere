@@ -23,15 +23,18 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextClock
 import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.abs
 
 /** Muse's latest card, for the standby screen. Only in memory: it may be private, and after a restart it is old news. Main thread. */
 object LastCard {
@@ -65,9 +68,12 @@ private enum class Role { PRIMARY, SECONDARY, ACCENT }
 
 private class ZoneLine(val view: TextView, val fullSp: Float, val dimSp: Float, val role: Role, val detail: Boolean = false)
 
-private class Zone(val container: LinearLayout) {
+/** One zone: [root] fills the zone's rectangle on screen, [content] is the column of lines inside it.
+ *  The wing zones scroll, so their root is a ScrollView around the column; the clock's root is the column itself. */
+private class Zone(val root: View, val content: LinearLayout) {
     val lines = mutableListOf<ZoneLine>()
-    fun clear() { container.removeAllViews(); lines.clear() }
+    fun clear() { content.removeAllViews(); lines.clear() }
+    fun resetScroll() { (root as? ScrollView)?.scrollTo(0, 0) }
 }
 
 private const val DAY_MS = 86_400_000L
@@ -78,12 +84,29 @@ private const val DAY_MS = 86_400_000L
  * at a time; the others stay present at a low colour step (a dimmer palette, never alpha or blur),
  * so the eye always knows where everything lives. Tapping a zone emphasises it, tapping the clock
  * or the emphasised zone again settles back to the clock, and 60 s without a touch does the same.
- * The whole arrangement still wanders a little every minute, so that nothing burns into the display.
+ * An emphasised wing scrolls: a drag inside it runs through its whole list, while a tap (a touch
+ * without travel) still just switches the emphasis. The whole arrangement still wanders a little
+ * every minute, so that nothing burns into the display.
  */
 class StandbyView(context: Context) : ViewGroup(context) {
-    private val calendarZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
-    private val clockZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
-    private val boardZone = Zone(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6)) })
+    private fun contentColumn(centered: Boolean = false) = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        if (centered) gravity = Gravity.CENTER
+        setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+    }
+
+    private fun scrollable(content: LinearLayout) = ScrollView(context).apply {
+        isVerticalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        addView(content, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    private val calendarContent = contentColumn()
+    private val calendarZone = Zone(scrollable(calendarContent), calendarContent)
+    private val clockContent = contentColumn(centered = true)
+    private val clockZone = Zone(clockContent, clockContent)
+    private val boardContent = contentColumn()
+    private val boardZone = Zone(scrollable(boardContent), boardContent)
     private val zones: Map<Focus, Zone> = mapOf(Focus.CALENDAR to calendarZone, Focus.CLOCK to clockZone, Focus.BOARD to boardZone)
 
     private val clock = TextClock(context).apply { includeFontPadding = false; gravity = Gravity.CENTER }
@@ -120,6 +143,13 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var wanderX = 0f; private var wanderY = 0f
     private var shortSide = 0
 
+    private var downX = 0f; private var downY = 0f; private var gestured = false
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+    /** A tap that landed outside every zone and the pill. The hosting activity ends the screen on
+     *  it; the screen saver leaves this null and simply stays. Scroll drags never reach it. */
+    var onTapOutside: (() -> Unit)? = null
+
     private var calendarState: CalendarState = CalendarState.NoPermission
     private var calendarLoadedAt = Long.MIN_VALUE
     private var calendarSignature = ""
@@ -131,14 +161,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     init {
         setBackgroundColor(Color.BLACK)
-        clockZone.container.addView(clock)
+        clockZone.content.addView(clock)
         val date = TextClock(context).apply {
             val pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEEMMMMd")
             format12Hour = pattern; format24Hour = pattern
             includeFontPadding = false; gravity = Gravity.CENTER
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }
         clockZone.lines += ZoneLine(date, 20f, 15f, Role.SECONDARY)
-        clockZone.container.addView(date)
+        clockZone.content.addView(date)
         microphone = addLine(clockZone, 16f, 13f, Role.ACCENT)
         connection = addLine(clockZone, 14f, 11f, Role.SECONDARY)
         pill.orientation = LinearLayout.HORIZONTAL
@@ -150,7 +181,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         pillText.maxLines = 1; pillText.ellipsize = TextUtils.TruncateAt.END; pillText.textSize = 15f; pillText.includeFontPadding = false
         pill.addView(pillText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         pill.addView(TextView(context).apply { text = "›"; textSize = 18f; setTextColor(context.getColor(R.color.ink_dim)); includeFontPadding = false })
-        for (zone in zones.values) addView(zone.container)
+        for (zone in zones.values) addView(zone.root)
         addView(pill)
         rebuildCalendar()
         rebuildBoard(locked = false)
@@ -164,7 +195,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             includeFontPadding = false
             setPadding(0, context.dp(2), 0, 0)
         }
-        zone.container.addView(view)
+        zone.content.addView(view)
         zone.lines += ZoneLine(view, fullSp, dimSp, role, detail)
         return view
     }
@@ -176,9 +207,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
         setMeasuredDimension(w, h)
         shortSide = minOf(w, h)
         computeRects(w, h)
-        measureZone(calendarZone.container, calRect)
-        measureZone(clockZone.container, clockRect)
-        measureZone(boardZone.container, boardRect)
+        measureZone(calendarZone.root, calRect)
+        measureZone(clockZone.root, clockRect)
+        measureZone(boardZone.root, boardRect)
         measureZone(pill, pillRect)
     }
 
@@ -219,9 +250,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        layoutChild(calendarZone.container, calRect)
-        layoutChild(clockZone.container, clockRect)
-        layoutChild(boardZone.container, boardRect)
+        layoutChild(calendarZone.root, calRect)
+        layoutChild(clockZone.root, clockRect)
+        layoutChild(boardZone.root, boardRect)
         layoutChild(pill, pillRect)
         place()
     }
@@ -297,16 +328,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
                     }
                 }
                 // The emphasised state opens the whole of today's timeline, past items struck through.
+                // Every entry is added: the zone scrolls, so nothing has to be held back.
                 val today = events.filter { it.begin < tomorrowStart }
-                val shown = today.take(MAX_TIMELINE)
-                for (event in shown) {
+                for (event in today) {
                     val line = addLine(calendarZone, 15f, 12f, if (event.end <= now) Role.SECONDARY else Role.PRIMARY, detail = true)
                     line.text = "${timeLabel(event)} ${event.title}"
                     if (event.end <= now) line.paintFlags = line.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-                }
-                if (today.size > shown.size) {
-                    addLine(calendarZone, 13f, 11f, Role.SECONDARY, detail = true).text =
-                        context.getString(R.string.standby_more, today.size - shown.size)
                 }
                 if (next != null && tomorrowFirst != null) {
                     addLine(calendarZone, 14f, 12f, Role.SECONDARY, detail = true).text =
@@ -374,9 +401,21 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) noteTouch()
-        if (event.actionMasked == MotionEvent.ACTION_UP) tapAt(event.x, event.y)
+    /** Every touch passes through here first, so a tap and a scroll drag can be told apart before
+     *  either is acted on: travel beyond the touch slop makes the gesture a scroll (the wing's
+     *  ScrollView then runs it), and only a touch that lifts where it landed counts as a tap.
+     *  Scrolling also counts as activity for the idle timer, like any other touch. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = event.x; downY = event.y; gestured = false; noteTouch() }
+            MotionEvent.ACTION_MOVE -> {
+                if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
+                if (gestured) noteTouch()
+            }
+            MotionEvent.ACTION_UP -> if (!gestured && !tapAt(event.x, event.y)) onTapOutside?.invoke()
+            MotionEvent.ACTION_CANCEL -> gestured = false
+        }
+        super.dispatchTouchEvent(event)
         return true
     }
 
@@ -391,6 +430,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private fun setFocus(target: Focus) {
         if (target != focus) {
             focus = target
+            for (zone in zones.values) zone.resetScroll()   // a zone is always entered at its top
             applyVisibility()   // the content set changes at once; sizes and colours then glide
             val from = emphasis.toMap()
             val to = Focus.values().associateWith { if (it == target) 1f else 0f }
@@ -437,6 +477,19 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val clockE = emphasis.getValue(Focus.CLOCK)
         if (shortSide > 0) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, lerp(shortSide * 0.085f, shortSide * 0.20f, clockE))
         clock.setTextColor(colorFor(Role.PRIMARY, clockE, night))
+        fitClockText()
+    }
+
+    /** The clock keeps its anchor in the middle zone, but an emphasised wing borrows width from it.
+     *  If the time at the dimmed size would be wider than what is left of the zone, shrink it to
+     *  fit rather than letting it clip against the zone's edge. */
+    private fun fitClockText() {
+        val room = clockRect.width() - clockContent.paddingLeft - clockContent.paddingRight
+        if (room <= 0) return
+        val text = clock.text?.toString().orEmpty()
+        if (text.isEmpty()) return
+        val width = clock.paint.measureText(text)
+        if (width > room) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, clock.textSize * room / width)
     }
 
     private fun colorFor(role: Role, e: Float, night: Boolean): Int {
@@ -454,7 +507,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val travelX = maxOf(context.dp(10), width / 40); val travelY = maxOf(context.dp(10), height / 40)
         wanderX = wander(minute, 7, travelX).toFloat()
         wanderY = wander(minute, 11, travelY).toFloat()
-        for (zone in zones.values) { zone.container.translationX = wanderX; zone.container.translationY = wanderY }
+        for (zone in zones.values) { zone.root.translationX = wanderX; zone.root.translationY = wanderY }
         pill.translationX = wanderX; pill.translationY = wanderY
     }
 
@@ -462,7 +515,6 @@ class StandbyView(context: Context) : ViewGroup(context) {
         private const val EDGE_DP = 24
         private const val IDLE_MS = 60_000L
         private const val SUMMARY_LINES = 2
-        private const val MAX_TIMELINE = 10
         private const val CHAT_PAGE = 5
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
@@ -487,6 +539,7 @@ class StandbyActivity : Activity() {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         standby = StandbyView(this)
+        standby.onTapOutside = { finish() }
         setContentView(standby)
         CalendarReader.request(this)
     }
@@ -515,12 +568,9 @@ class StandbyActivity : Activity() {
         return true
     }
 
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            if (!standby.tapAt(event.x, event.y)) finish()
-        }
-        return true
-    }
+    /** Touches belong to the standby view: it tells taps from scrolls, works the zones, and only
+     *  reports a tap outside them (see onTapOutside), which is what ends this screen. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean = super.dispatchTouchEvent(event)
 }
 
 /** The same as Android's screen saver. Interactive, so that the zones and the pill can be tapped;
