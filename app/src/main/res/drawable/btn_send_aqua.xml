@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The send circle with something to send: Mumu aqua. Focus still shows,
+     as a dark ring, for d-pad users. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape android:shape="oval">
+            <solid android:color="@color/mumu_aqua" />
+            <stroke
+                android:width="2dp"
+                android:color="@color/mumu_ink" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@color/mumu_aqua" />
+        </shape>
+    </item>
+</selector>

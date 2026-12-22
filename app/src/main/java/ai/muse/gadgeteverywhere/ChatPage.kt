@@ -476,7 +476,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         // list, never a yank back down. Tapping it rejoins the tail.
         val hint = Ui.bodyText(activity, 13f).apply {
             text = activity.getString(R.string.chat_new_messages)
-            setTextColor(activity.getColor(R.color.accent))
+            setTextColor(activity.getColor(if (standalone) R.color.mumu_aqua else R.color.accent))
             gravity = Gravity.CENTER
             setPadding(0, activity.dp(6), 0, activity.dp(2))
             visibility = View.GONE
@@ -552,9 +552,26 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
                 }
                 false
             }
+            // In the reading column the composer is one dark pill (wrapped below): the field
+            // sits in it bare, in the same large type as the conversation, one line until it grows.
+            input.setBackgroundResource(0)
+            input.textSize = 20f
+            input.minLines = 1
+            input.setPadding(activity.dp(8), activity.dp(10), activity.dp(8), activity.dp(10))
         }
         val send = Ui.primaryButton(activity, activity.getString(R.string.chat_send)).apply { tag = "chat_send"; setOnClickListener { submit() } }
         sendButton = send
+        if (standalone) {
+            // Send is the aqua circle at the pill's end, an up-arrow as in the agreed mock.
+            // The tag, the click and the enabled rule stay the page's own; updateSend owns
+            // the colours (aqua with something to send, dim without).
+            send.text = "↑"
+            send.textSize = 20f
+            send.minWidth = 0
+            send.minimumWidth = 0
+            send.minHeight = 0
+            send.setPadding(0, 0, 0, 0)
+        }
         attachButton = Ui.secondaryButton(activity, activity.getString(R.string.chat_attach)).apply { tag = "chat_attach"; setOnClickListener { pickImage() } }
         lastButton = Ui.secondaryButton(activity, activity.getString(R.string.chat_last_photo)).apply { tag = "chat_last_photo"; setOnClickListener { useLastCameraPhoto() } }
         val bar = LinearLayout(activity).apply {
@@ -578,7 +595,33 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         }
         bar.addView(input)
         bar.addView(send)
-        content.addView(bar)
+        if (standalone) {
+            // The bar becomes the mock's dark pill, the reading column's width: the "+" a
+            // dark circle at its head, the bare field, the aqua send circle at its end.
+            bar.gravity = Gravity.CENTER_VERTICAL
+            moreButton?.let { more ->
+                more.minWidth = 0
+                more.minimumWidth = 0
+                more.minHeight = 0
+                more.setPadding(0, 0, 0, 0)
+                more.textSize = 22f
+                more.setBackgroundResource(R.drawable.btn_circle_dark)
+                more.layoutParams = LinearLayout.LayoutParams(activity.dp(48), activity.dp(48)).apply { marginEnd = activity.dp(8) }
+            }
+            input.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            send.layoutParams = LinearLayout.LayoutParams(activity.dp(48), activity.dp(48)).apply { marginStart = activity.dp(8) }
+            val pill = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.composer_bar)
+                setPadding(activity.dp(8), activity.dp(6), activity.dp(8), activity.dp(6))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(10); bottomMargin = activity.dp(2) }
+                addView(bar)
+            }
+            content.addView(pill)
+        } else {
+            content.addView(bar)
+        }
         updateImageLabel()
         renderActions()
         // The call and dictate buttons follow the microphone: plugging a headset in or out rebuilds the row.
@@ -609,6 +652,13 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         val send = sendButton ?: return
         send.isEnabled = canSend() && recorder == null
         val hasContent = field?.text?.isNotBlank() == true || model.image != null || model.preparing
+        if (standalone) {
+            // The send circle: aqua with dark ink when there is something to send, a dim
+            // circle when there is not. The enabled rule above is unchanged.
+            send.setBackgroundResource(if (hasContent) R.drawable.btn_send_aqua else R.drawable.btn_send_idle)
+            send.setTextColor(activity.getColor(if (hasContent) R.color.mumu_ink else R.color.ink_dim))
+            return
+        }
         send.setBackgroundResource(if (hasContent) R.drawable.btn_primary else R.drawable.btn_secondary)
         send.setTextColor(activity.getColor(if (hasContent) R.color.accent_ink else R.color.ink))
     }
