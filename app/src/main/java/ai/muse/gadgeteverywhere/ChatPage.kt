@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -20,6 +22,9 @@ import android.widget.TextView
 import ai.muse.gadgeteverywhere.Ui.dp
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 typealias Line = ChatLine
 
@@ -289,6 +294,17 @@ class ChatPage(private val activity: Activity) {
     private var attachButton: Button? = null
     private var lastButton: Button? = null
     private var pageRoot: LinearLayout? = null
+    private var stripTime: TextView? = null
+    private var stripNext: TextView? = null
+    private var stripConn: TextView? = null
+    private val stripHandler = Handler(Looper.getMainLooper())
+    private val stripTicker = object : Runnable {
+        override fun run() {
+            if (stripTime == null) return
+            refreshStrip(includeCalendar = true)
+            stripHandler.postDelayed(this, STRIP_REFRESH_MS)
+        }
+    }
     private var audio: android.media.AudioManager? = null
     private var shownMic: Boolean? = null
     private var recorder: VoiceNoteRecorder? = null
@@ -321,6 +337,7 @@ class ChatPage(private val activity: Activity) {
         const val PICK_IMAGE = 41
         const val DICTATE = 42
         const val REQUEST_MIC = 62
+        private const val STRIP_REFRESH_MS = 30_000L
 
         /** Asks for the microphone; device tests replace these so no system dialog appears. */
         @Volatile var requestMic: (Activity) -> Unit = { it.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQUEST_MIC) }
@@ -345,16 +362,36 @@ class ChatPage(private val activity: Activity) {
         audio?.unregisterAudioDeviceCallback(deviceCallback); audio = null
         CallSession.unobserve(callObserver)
         actionHost = null; pageRoot = null
+        stripHandler.removeCallbacks(stripTicker)
+        stripTime = null; stripNext = null; stripConn = null
         container = null; scroller = null; field = null; imageLabel = null; sendButton = null; attachButton = null; lastButton = null; recordButton = null; dictateButton = null; timeLabel = null
         if (model.page === this) { model.page = null; model.stopLive() }
     }
 
     fun build(content: LinearLayout) {
         pageRoot = content
-        content.addView(Ui.twoToneTitle(activity, activity.getString(R.string.nav_chat), "", 28f).apply { Ui.run { accessibilityHeadingCompat() } })
-        content.addView(Ui.bodyText(activity, 15f).apply {
-            text = activity.getString(R.string.chat_help); setTextColor(activity.getColor(R.color.ink_dim)); setPadding(0, activity.dp(6), 0, activity.dp(12))
-        })
+        // A slim presence strip instead of a title block: the time, the next calendar event and
+        // the connection state, all dim. It is not a control; tapping it does nothing.
+        val strip = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, activity.dp(2), 0, activity.dp(8))
+        }
+        stripTime = Ui.bodyText(activity, 14f).apply { setTextColor(activity.getColor(R.color.ink_dim)) }
+        stripNext = Ui.bodyText(activity, 14f).apply {
+            setTextColor(activity.getColor(R.color.ink_dim))
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = activity.dp(14); marginEnd = activity.dp(14) }
+        }
+        stripConn = Ui.bodyText(activity, 14f)
+        strip.addView(stripTime)
+        strip.addView(stripNext)
+        strip.addView(stripConn)
+        content.addView(strip)
+        refreshStrip(includeCalendar = true)
+        stripHandler.removeCallbacks(stripTicker)
+        stripHandler.postDelayed(stripTicker, STRIP_REFRESH_MS)
         val list = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             isFocusable = true
@@ -502,9 +539,36 @@ class ChatPage(private val activity: Activity) {
         updateSend()
         recordButton?.isEnabled = !model.busy && callFree()
         updateImageLabel()
+        refreshStrip(includeCalendar = false)
         // Follow the conversation: a streaming reply grows the last bubble, so stay at the bottom.
         val scroll = scroller
         scroll?.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** The strip's three parts. The calendar is only re-read on the slow ticker and at build:
+     *  a resolver query per streamed chunk would be waste. No permission or no event left
+     *  today leaves the middle simply empty. */
+    private fun refreshStrip(includeCalendar: Boolean) {
+        stripTime?.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        if (includeCalendar) {
+            stripNext?.text = when (val state = CalendarReader.load(activity)) {
+                is CalendarState.Loaded -> {
+                    val now = System.currentTimeMillis()
+                    state.events.firstOrNull { it.end > now }?.let { event ->
+                        val at = if (event.allDay) activity.getString(R.string.standby_all_day)
+                                 else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(event.begin))
+                        "$at ${event.title}"
+                    }.orEmpty()
+                }
+                CalendarState.NoPermission -> ""
+            }
+        }
+        stripConn?.let { view ->
+            val state = DeviceBridge.current?.connection?.optString("state") ?: GadgetService.lastState
+            val text = activity.getString(GadgetService.stateLabel(state))
+            if (view.text.toString() != text) view.text = text
+            view.setTextColor(activity.getColor(when (state) { "connected" -> R.color.ok; "error" -> R.color.bad; else -> R.color.ink_dim }))
+        }
     }
 
     /** Bubbles cap at about three quarters of the chat column, mirroring ControlActivity's chrome. */
