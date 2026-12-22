@@ -421,9 +421,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private fun openChat() {
         seenCard = LastCard.current(context)
-        // The chat is ControlActivity's sixth page; the existing "page" extra opens it directly.
+        // The pill opens the conversation's own screen; ControlActivity's chat page stays in
+        // its navigation as the fallback.
         context.startActivity(
-            Intent(context, ControlActivity::class.java).putExtra("page", CHAT_PAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            Intent(context, ChatActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
 
@@ -515,7 +516,6 @@ class StandbyView(context: Context) : ViewGroup(context) {
         private const val EDGE_DP = 24
         private const val IDLE_MS = 60_000L
         private const val SUMMARY_LINES = 2
-        private const val CHAT_PAGE = 5
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
