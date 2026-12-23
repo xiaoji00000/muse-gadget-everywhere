@@ -78,7 +78,10 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   animated factors bend the layout: `domeGrow` (the dome grows upward for
   recording; the zones keep the ungrown height) and `replyT` (the clock zone
   glides to a shallow strip across the top; the reply column takes the middle
-  60% of the width between the strip and the dome).
+  60% of the width between the strip and the dome). `convT` bends it the other
+  way (stage 5.2): the clock zone glides to a narrow rail on the left at full
+  height, and the conversation column takes the middle 60% of the width at the
+  screen's full height, from the top edge down to above the small dome head.
 - Colour: three palettes are encoded per `Role` (PRIMARY / SECONDARY / ACCENT) in
   the `palettes` map as `[day presence, day full, night presence, night full]`;
   `applyEmphasis()` interpolates text sizes and colours with `ArgbEvaluator`
@@ -88,17 +91,21 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
 - Content: `rebuildCalendar()`, `rebuildBoard()`, `refreshDome()` rebuild line
   lists; lines are `ZoneLine`s with a `detail` flag — detail lines only show while
   their zone is emphasised (`applyVisibility()`). `refresh()` runs on a 5 s tick.
-- Anti-burn-in: `place()` micro-shift, applied as translation on the zone
-  roots (independent of the wings' internal `scrollY`). Since stage 5.1 the
-  ordinary wander is continuous (`wanderSmooth()`): the place is computed from
-  the time itself and re-placed every three seconds by the wander ticker, each
-  step under a pixel - the same grounds and round trips as the old
-  minute-stepped `wander()` (kept for reference), but no jump ever shows. The **resting level**
-  adds a wide drift on the clock zone only: a pseudo-random ground (seeded by the
-  five-minute slot, up to a seventh of the screen in either direction) that the
-  clock glides to over four seconds. Hit tests subtract only the ordinary wander,
-  and the resting screen takes no hits but the waking touch, so the drift never
-  disturbs them; the full state keeps the ordinary wander alone.
+- Anti-burn-in: `place()` shift, applied as translation on the zone roots
+  (independent of the wings' internal `scrollY`). Since stage 5.2 the ordinary
+  wander **teleports**: one pseudo-random ground per five-minute slot (seeded
+  by the slot, anywhere within ±max(10 dp, w/40) × ±max(10 dp, h/40)), jumped
+  to outright — no glide, no steps. (This replaces both the old minute-stepped
+  `wander()`, kept for reference, and stage 5.1's continuous `wanderSmooth()`
+  glide.) `place()` runs on the 5 s refresh tick, so a new slot lands within
+  seconds of its boundary. The **resting level** adds a wide drift on the clock
+  zone only: a pseudo-random ground (seeded by the five-minute slot, up to a
+  seventh of the screen in either direction), likewise teleported — and every
+  teleport inside a rest also advances the resting clock's face (below). The
+  only glide left is the fold back to the ordinary wander when the screen wakes
+  (600 ms). Hit tests subtract only the ordinary wander, and the resting screen
+  takes no hits but the waking touch, so the drift never disturbs them; the full
+  state keeps the ordinary wander alone.
 - **Battery ring.** A small widget-style ring in the bottom-left corner (the empty
   ground under the calendar wing): 40 dp across, a thin dark-grey track, an aqua
   arc as long as the charge, the percentage small inside it - everything drawn a
@@ -111,12 +118,14 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   turns the cancel red, dimmed like the rest of the ring; night takes the
   night aqua. Colours are handed in by the standby at its
   own steps — the ring only draws.
-- **Resting clock faces.** The resting level rotates five faces, advancing at every
-  entry, all at the resting dim step (0.28 day / 0.16 night of the face's base
-  colour — never brighter): 0 thin white (the standby's own), 1 thin warm ivory,
-  2 an aqua outline (stroke only), 3 a system serif in warm grey, 4 a dot matrix.
-  Faces 2 and 4 are drawn by `RestClockView` on canvas (a 3×5 dot font lives
-  there); the rest only restyle the `TextClock`. No font files are bundled.
+- **Resting clock faces.** The resting level rotates five faces, advancing at
+  every entry and at every five-minute teleport inside the rest (stage 5.2 — a
+  long rest cycles through the faces instead of wearing one), all at the resting
+  dim step (0.28 day / 0.16 night of the face's base colour — never brighter):
+  0 thin white (the standby's own), 1 thin warm ivory, 2 an aqua outline (stroke
+  only), 3 a system serif in warm grey, 4 a dot matrix. Faces 2 and 4 are drawn
+  by `RestClockView` on canvas (a 3×5 dot font lives there); the rest only
+  restyle the `TextClock`. No font files are bundled.
 
 ### State machine and gesture interface — `Standby.kt`
 
@@ -152,18 +161,24 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   still lights the dome for 15 s (the peek), and a touch on the lit dome
   opens that card as a reply instead of only waking the screen.
 - **The conversation state** (`showConversation()` / `exitConversation()`, stage
-  5.1): an upward swipe on the clock state opens the whole transcript
-  (`ChatModel.lines`, the same lines the reply state watches) in the reading
-  column - his lines as aqua bubbles (a voice note as the wave glyph and its
-  seconds; the line carries no transcript), Muse's as 20 sp body text with the
-  aqua dot. The clock glides to its strip and the dome shrinks to a small head
-  whose hold records exactly as on the standby (slide-up cancel included);
-  sending stays in the state and the reply lands in the column. The column
-  rebuilds on a 600 ms ticker when the conversation moves, following the tail
-  unless the reader has scrolled up. Exits: a pull down past the top of the
-  list, a tap outside the column, or 90 s idle. It is separate from the reply
-  state: a reply arriving at the standby still opens the reply state, and
-  while the conversation is open, arrivals land in the column instead.
+  5.1, layout and gestures revised 5.2): an upward swipe **that starts on the
+  dome band** opens the whole transcript (`ChatModel.lines`, the same lines the
+  reply state watches) in the reading column - his lines as aqua bubbles (a
+  voice note as the wave glyph and its seconds; the line carries no
+  transcript), Muse's as 20 sp body text with the aqua dot. The clock steps
+  aside into a narrow rail on the left at full height (the reply state keeps
+  its top strip), the wings fade, and the dome shrinks to a small head whose
+  hold records exactly as on the standby (slide-up cancel included); sending
+  stays in the state and the reply lands in the column. Opening lands on the
+  newest line. The column rebuilds on a 600 ms ticker when the conversation
+  moves, following the tail unless the reader has scrolled up. Inside, the
+  list scrolls **natively**, exactly like any chat app - push up for what
+  follows, pull down for what came before; no direction is reversed and no
+  overscroll or fling leaves the state. Exits: a tap outside the column, a
+  reading drag that slides down into the dome band (sliding home to the
+  dome), or 90 s idle. It is separate from the reply state: a reply arriving
+  at the standby still opens the reply state, and while the conversation is
+  open, arrivals land in the column instead.
 - Taps: `tapAt(x, y)` — dome → the unread card as a reply (nothing unread:
   the tap is spent; **no chat screen opens**); calendar zone toggles S1 (and
   requests the calendar permission); board zone toggles S2; clock zone → S0.
@@ -173,9 +188,14 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   the touch slop is a drag, a tap is a lift without travel. Drags belong to the
   wing `ScrollView`s; a drag ending as a fling goes to `swipe(dx, dy)`:
   S0 swipe right → S1, swipe left → S2; S1 swipe left → S0; S2 swipe right → S0.
-  S0 swipe **up** → the conversation state (below). Swipes are off while
-  recording or reading. While the device is locked, taps and swipes change
-  nothing (summaries only).
+  S0 swipe **up** → the conversation state, but only when the swipe **starts on
+  the dome band** (stage 5.2; an up-swipe from anywhere else opens nothing).
+  The dome's three gestures are told apart by the existing guards: a tap is
+  spent on the dome, a hold past the long-press timeout records (any travel
+  past 70 dp disarms the hold first), and a quick up-fling lifts before the
+  timeout with the hold disarmed on the lift. Swipes are off while recording
+  or reading. While the device is locked, taps and swipes change nothing
+  (summaries only).
 - **Terminal pinning.** `StandbyActivity` (only) calls `startLockTask()` on
   resume: pinned, the status bar cannot be pulled down and other apps'
   notifications stay out. The way out is a **three-second hold on the clock
