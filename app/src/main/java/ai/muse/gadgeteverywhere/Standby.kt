@@ -133,7 +133,10 @@ private const val DAY_MS = 86_400_000L
  * the opposite swipe from a wing comes back, and an upward fling on the clock opens the chat.
  * An emphasised wing scrolls: a drag inside it runs through its whole list, while a tap (a touch
  * without travel) still just switches the emphasis. The whole arrangement still wanders a little
- * every minute, so that nothing burns into the display.
+ * every minute, so that nothing burns into the display. A minute without a touch in
+ * the full state settles it further, to a resting level that keeps only the clock and
+ * the date, one colour step below presence; any touch brings the full screen back,
+ * and that touch does nothing else.
  */
 class StandbyView(context: Context) : ViewGroup(context) {
     private fun contentColumn(centered: Boolean = false) = LinearLayout(context).apply {
@@ -162,6 +165,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     }
     private val microphone: TextView
     private val connection: TextView
+    private var dateLine: TextView? = null
 
     private val domeBackground = DomeDrawable(context.getColor(R.color.mumu_aqua))
     private val dome = LinearLayout(context)
@@ -188,7 +192,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val emphasis = mutableMapOf(Focus.CLOCK to 1f, Focus.CALENDAR to 0f, Focus.BOARD to 0f)
     private var animator: ValueAnimator? = null
     private val idleHandler = Handler(Looper.getMainLooper())
-    private val idleBack = Runnable { setFocus(Focus.CLOCK) }
+    /** The one idle countdown, in two steps: a wing left alone comes back to the
+     *  clock first; the clock left alone drops to the resting level. */
+    private val idleBack = Runnable {
+        if (focus != Focus.CLOCK) setFocus(Focus.CLOCK) else enterRest()
+    }
 
     private val calRect = RectF(); private val clockRect = RectF(); private val boardRect = RectF(); private val domeRect = RectF()
     private val domeBand = RectF()
@@ -199,6 +207,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var downX = 0f; private var downY = 0f; private var gestured = false
     private var domeLongPress: Runnable? = null
     private var domeLongFired = false
+    /** The resting level: only the clock and the date, dimmer than presence. */
+    private var resting = false
+    private var wokeGesture = false
+    /** While resting, a just-arrived card lights the dome until this time. */
+    private var peekUntil = 0L
+    private val peekBack = Runnable { applyVisibility() }
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var velocityTracker: VelocityTracker? = null
 
@@ -226,6 +240,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }
         clockZone.lines += ZoneLine(date, 20f, 15f, Role.SECONDARY)
+        dateLine = date
         clockZone.content.addView(date)
         microphone = addLine(clockZone, 16f, 13f, Role.ACCENT)
         connection = addLine(clockZone, 14f, 11f, Role.SECONDARY)
@@ -352,10 +367,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
         view.layout(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); resetIdle() }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); idleHandler.removeCallbacks(idleBack); animator?.cancel()
+        removeCallbacks(tick); removeCallbacks(peekBack); idleHandler.removeCallbacks(idleBack); animator?.cancel()
         WakeWord.unobserve(observer); CallSession.unobserve(observer); super.onDetachedFromWindow()
     }
 
@@ -474,6 +489,17 @@ class StandbyView(context: Context) : ViewGroup(context) {
         domeBackground.color = context.getColor(if (isNight()) R.color.mumu_aqua_night else R.color.mumu_aqua)
         val ink = context.getColor(R.color.mumu_ink)
         domeDot.background = dot(if (unread) ink else scaled(ink, 0.4f))
+        // Resting, a card that has just arrived is worth a brief light: the dome
+        // comes up for a few seconds (applyVisibility times it by peekUntil), then
+        // the screen settles back. A card already seen never peeks, and the peek
+        // is not extended while it runs.
+        if (resting && unread) {
+            if (peekUntil == 0L) {
+                peekUntil = SystemClock.elapsedRealtime() + PEEK_MS
+                removeCallbacks(peekBack)
+                postDelayed(peekBack, PEEK_MS)
+            }
+        } else if (!unread) peekUntil = 0L
     }
 
     /** The dome's hit test, in untranslated coordinates (the caller has taken the
@@ -505,8 +531,16 @@ class StandbyView(context: Context) : ViewGroup(context) {
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = event.x; downY = event.y; gestured = false; noteTouch()
-                domeLongFired = false; armDomeLongPress(event.x, event.y)
+                downX = event.x; downY = event.y; gestured = false
+                if (resting) {
+                    // The touch that wakes the screen only wakes it: it does not also
+                    // switch a zone, open the dome or read as a tap outside.
+                    wokeGesture = true
+                    exitRest()
+                } else {
+                    noteTouch()
+                    domeLongFired = false; armDomeLongPress(event.x, event.y)
+                }
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
             }
@@ -518,12 +552,13 @@ class StandbyView(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
                 disarmDomeLongPress()
-                if (domeLongFired) domeLongFired = false
+                if (wokeGesture) wokeGesture = false
+                else if (domeLongFired) domeLongFired = false
                 else if (gestured) swipe(event.x - downX, event.y - downY)
                 else if (!tapAt(event.x, event.y)) onTapOutside?.invoke()
                 velocityTracker?.recycle(); velocityTracker = null
             }
-            MotionEvent.ACTION_CANCEL -> { gestured = false; disarmDomeLongPress(); domeLongFired = false; velocityTracker?.recycle(); velocityTracker = null }
+            MotionEvent.ACTION_CANCEL -> { gestured = false; disarmDomeLongPress(); domeLongFired = false; wokeGesture = false; velocityTracker?.recycle(); velocityTracker = null }
         }
         super.dispatchTouchEvent(event)
         return true
@@ -613,17 +648,51 @@ class StandbyView(context: Context) : ViewGroup(context) {
         resetIdle()
     }
 
-    private fun noteTouch() { if (focus != Focus.CLOCK) resetIdle() }
+    private fun noteTouch() { resetIdle() }
 
+    /** The one idle countdown: any touch starts it over, whatever state the screen
+     *  is in; while the screen rests it stays disarmed, because only a touch brings
+     *  the full screen back - and that touch starts the countdown again. */
     private fun resetIdle() {
         idleHandler.removeCallbacks(idleBack)
-        if (focus != Focus.CLOCK) idleHandler.postDelayed(idleBack, IDLE_MS)
+        if (!resting) idleHandler.postDelayed(idleBack, IDLE_MS)
     }
 
+    /** The resting level: the wings and the dome go away, the clock and the date
+     *  stay, one colour step below presence. The wander still runs - place() moves
+     *  the clock zone like any other - so nothing sits still long enough to burn in. */
+    private fun enterRest() {
+        if (resting) return
+        resting = true
+        applyEmphasis()
+        applyVisibility()
+    }
+
+    private fun exitRest() {
+        if (!resting) return
+        resting = false
+        peekUntil = 0L
+        applyEmphasis()
+        applyVisibility()
+        resetIdle()
+    }
+
+    /** The resting level's colours: the presence greys taken one step further down. */
+    private fun restColor(role: Role, night: Boolean): Int =
+        scaled(palettes.getValue(role)[1], if (night) 0.16f else 0.28f)
+
     private fun applyVisibility() {
+        // Resting, the wings and the dome are gone - except for the dome's brief
+        // peek at a card that has just arrived, which peekUntil times.
+        val peeking = resting && SystemClock.elapsedRealtime() < peekUntil
+        dome.visibility = if (resting && !peeking) View.GONE else View.VISIBLE
         for ((zoneFocus, zone) in zones) {
+            zone.root.visibility = if (resting && zoneFocus != Focus.CLOCK) View.GONE else View.VISIBLE
             for (line in zone.lines) {
-                val wanted = (!line.detail || focus == zoneFocus) && line.view.text.isNotEmpty()
+                val wanted = when {
+                    resting -> zoneFocus == Focus.CLOCK && line.view === dateLine
+                    else -> (!line.detail || focus == zoneFocus) && line.view.text.isNotEmpty()
+                }
                 line.view.visibility = if (wanted) View.VISIBLE else View.GONE
             }
         }
@@ -642,6 +711,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
         if (shortSide > 0) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, lerp(shortSide * 0.105f, shortSide * 0.24f, clockE))
         clock.setTextColor(colorFor(Role.PRIMARY, clockE, night))
         fitClockText()
+        if (resting) {
+            clock.setTextColor(restColor(Role.PRIMARY, night))
+            dateLine?.setTextColor(restColor(Role.SECONDARY, night))
+        }
     }
 
     /** The clock keeps its anchor in the middle zone, but an emphasised wing borrows width from it.
@@ -678,6 +751,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     companion object {
         private const val EDGE_DP = 24
         private const val IDLE_MS = 60_000L
+        private const val PEEK_MS = 15_000L
         private const val SUMMARY_LINES = 2
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
