@@ -374,6 +374,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var shortSide = 0
 
     private var downX = 0f; private var downY = 0f; private var gestured = false
+    /** The last clean tap, kept for the double tap that drops the screen to rest. */
+    private var lastTapAt = 0L; private var lastTapX = 0f; private var lastTapY = 0f
     private var domeLongPress: Runnable? = null
     private var domeLongFired = false
 
@@ -973,6 +975,28 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
     }
 
+    /** A second clean tap landing on the first one's spot inside the double-tap
+     *  window. The pair is spent on resting at once, and the window is cleared, so
+     *  a third tap starts a new pair. The taps are told apart at the second tap:
+     *  it never reaches [tapAt], so no single-tap action fires twice - but the
+     *  first tap has already done its own work (a zone switch, say), which the
+     *  resting screen simply covers. One exception: a double tap that starts on
+     *  the dome with an unread card - the first tap opens the card as a reply,
+     *  and in the reply state the second tap closes the reading, as any tap
+     *  there does. A hold is never a tap (it fires or is disarmed long before
+     *  the lift), and a drag is not one either (it ends in [swipe]). */
+    private fun isDoubleTap(x: Float, y: Float): Boolean {
+        val slop = context.dp(DOUBLE_TAP_SLOP_DP).toFloat()
+        val hit = SystemClock.uptimeMillis() - lastTapAt <= DOUBLE_TAP_MS &&
+            abs(x - lastTapX) <= slop && abs(y - lastTapY) <= slop
+        if (hit) lastTapAt = 0L
+        return hit
+    }
+
+    private fun markTap(x: Float, y: Float) {
+        lastTapAt = SystemClock.uptimeMillis(); lastTapX = x; lastTapY = y
+    }
+
     /** Every touch passes through here first, so a tap, a scroll drag and a swipe can be told
      *  apart before any of them is acted on: travel beyond the touch slop makes the gesture a
      *  drag (the wing's ScrollView then runs it if it is a scroll), a drag that ends as a fling
@@ -1068,7 +1092,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
                 }
                 else if (replyShown) { if (!gestured) exitReply() }
                 else if (gestured) swipe(event.x - downX, event.y - downY)
-                else if (!tapAt(event.x, event.y)) onTapOutside?.invoke()
+                else if (isDoubleTap(event.x, event.y)) enterRest()
+                else { markTap(event.x, event.y); if (!tapAt(event.x, event.y)) onTapOutside?.invoke() }
                 velocityTracker?.recycle(); velocityTracker = null
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -1846,6 +1871,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
     companion object {
         private const val EDGE_DP = 24
         private const val IDLE_MS = 60_000L
+        /** A double tap: two clean taps this close in time and space rest the screen. */
+        private const val DOUBLE_TAP_MS = 300L
+        private const val DOUBLE_TAP_SLOP_DP = 48
         private const val REPLY_IDLE_MS = 90_000L
         private const val PEEK_MS = 15_000L
         private const val SUMMARY_LINES = 2
