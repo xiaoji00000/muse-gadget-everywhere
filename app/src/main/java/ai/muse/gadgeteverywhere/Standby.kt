@@ -432,9 +432,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var replyCardBaseline = false
     private var replyCardShown: LastCard.Card? = null
 
-    // The conversation, read back on this screen (stage 5.1): an upward swipe on
-    // the clock state opens the whole transcript in the reading column; the dome
-    // shrinks to a small head at the bottom that still takes a hold to record.
+    // The conversation, read back on this screen (stage 5.1): an upward swipe
+    // starting on the dome opens the whole transcript in the reading column; the
+    // dome shrinks to a small head at the bottom that still takes a hold to
+    // record, and the clock steps aside into a rail on the left (stage 5.2).
     private val convScroll: ScrollView
     private val convColumn: LinearLayout
     private val convRect = RectF()
@@ -443,6 +444,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var convAnimator: ValueAnimator? = null
     private var convSignature = ""
     private var convFollow = true
+    /** The standby touch now going down started on the dome band: the conversation
+     *  opens only for an upward swipe that starts there (stage 5.2) - a swipe up
+     *  from anywhere else on the clock state is not the door any more. */
+    private var downOnDome = false
+    /** In the conversation, whether the reading drag is currently inside the dome
+     *  band: entering it from above is the slide home (stage 5.2). */
+    private var convInBand = false
+    /** The slide home fired mid-drag; the lift that ends the drag is spent. */
+    private var convDomeExit = false
     private val convTicker = object : Runnable {
         override fun run() {
             if (!convShown) return
@@ -910,6 +920,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x; downY = event.y; gestured = false
+                downOnDome = domeHit(event.x - wanderX, event.y - wanderY)
+                convInBand = downOnDome; convDomeExit = false
                 if (replyShown || convShown) {
                     // Reading: a touch restarts the reading deadline. A drag scrolls
                     // the column (the children get it below); only a clean tap closes.
@@ -957,12 +969,26 @@ class StandbyView(context: Context) : ViewGroup(context) {
                     if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
                     if (convShown && domeLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmDomeLongPress()
                     if (convShown && clockLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmClockLongPress()
+                    if (convShown) {
+                        // Sliding home: a reading drag that reaches the dome band
+                        // from above ends the reading where it lands. A drag that
+                        // started on the small dome itself never counts - it
+                        // starts inside the band, and while its hold is armed the
+                        // press guards below keep it the recording's.
+                        val inBand = domeHit(event.x - wanderX, event.y - wanderY)
+                        if (inBand && !convInBand && gestured && domeLongPress == null && clockLongPress == null && !pressHeld && !voiceActive()) {
+                            convDomeExit = true
+                            exitConversation()
+                        }
+                        convInBand = inBand
+                    }
                 }
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
                 disarmDomeLongPress(); disarmClockLongPress()
-                if (wokeGesture) wokeGesture = false
+                if (convDomeExit) convDomeExit = false
+                else if (wokeGesture) wokeGesture = false
                 else if (pressHeld || voiceActive()) finishVoicePress(send = !releaseCancel)
                 else if (domeLongFired) domeLongFired = false
                 else if (clockLongFired) clockLongFired = false
@@ -972,10 +998,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
                         // is the hold); outside the column it closes the reading.
                         val px = event.x - wanderX; val py = event.y - wanderY
                         if (!domeHit(px, py) && !convRect.contains(px, py)) exitConversation()
-                    } else if (convScroll.scrollY <= 0 && event.y - downY > context.dp(48)) {
-                        // Pulled down past the top of the transcript: back to the clock.
-                        exitConversation()
                     }
+                    // A drag in the conversation is the column's own native
+                    // scrolling and nothing else (stage 5.2): no overscroll or
+                    // fling home. The ways back are the tap outside and the
+                    // slide down into the dome band (the MOVE branch above).
                 }
                 else if (replyShown) { if (!gestured) exitReply() }
                 else if (gestured) swipe(event.x - downX, event.y - downY)
@@ -985,7 +1012,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_CANCEL -> {
                 // A gesture the system took away mid-hold cancels the note, as in the chat.
                 if (pressHeld || voiceActive()) finishVoicePress(send = false)
-                gestured = false; disarmDomeLongPress(); disarmClockLongPress(); domeLongFired = false; clockLongFired = false; wokeGesture = false
+                gestured = false; disarmDomeLongPress(); disarmClockLongPress(); domeLongFired = false; clockLongFired = false; wokeGesture = false; convDomeExit = false
                 velocityTracker?.recycle(); velocityTracker = null
             }
         }
@@ -1007,10 +1034,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val minFling = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
         val travel = context.dp(48).toFloat()
         if (Hardware.isLocked(context)) return
-        // Up, on the clock state: the conversation opens for reading back. (The
-        // wings keep their sideways swipes; their vertical drags are scrolls.)
+        // Up from the dome, on the clock state: the conversation opens for
+        // reading back (stage 5.2 - the swipe must have started on the dome
+        // band; from anywhere else it opens nothing. The wings keep their
+        // sideways swipes; their vertical drags are scrolls.)
         if (abs(dy) > abs(dx) && dy < -travel && abs(tracker.yVelocity) > minFling) {
-            if (focus == Focus.CLOCK && !convShown) showConversation()
+            if (focus == Focus.CLOCK && !convShown && downOnDome) showConversation()
             return
         }
         if (abs(dx) > abs(dy) && abs(dx) > travel && abs(tracker.xVelocity) > minFling) {
