@@ -25,7 +25,6 @@ import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -695,7 +694,16 @@ class StandbyView(context: Context) : ViewGroup(context) {
     }
 }
 
-/** The standby screen from the home page. A press on a zone works it; a press anywhere else ends it. */
+/**
+ * The standby screen as a resident terminal: a plain activity the user opens on
+ * purpose - the home page's Terminal mode - and leaves on purpose, with Back or
+ * Home. It hosts the same [StandbyView] as the screen saver (zones, dome, swipes,
+ * the dome's long press into a voice note), but where the dream is at the mercy of
+ * the system's idle and lock flow, this is ordinary app behaviour: the screen stays
+ * on, no stray tap outside the zones ends it, nothing finishes it from onPause,
+ * and coming back after Home or a lock simply resumes it. The dream remains as
+ * the second road to the same screen.
+ */
 class StandbyActivity : Activity() {
     private lateinit var standby: StandbyView
 
@@ -703,7 +711,6 @@ class StandbyActivity : Activity() {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         standby = StandbyView(this)
-        standby.onTapOutside = { finish() }
         setContentView(standby)
         CalendarReader.request(this)
     }
@@ -724,17 +731,6 @@ class StandbyActivity : Activity() {
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
         }
     }
-
-    /** On the release, so that it does not reach the screen below. The volume stays the volume. */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode in listOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE)) return super.dispatchKeyEvent(event)
-        if (event.action == KeyEvent.ACTION_UP) finish()
-        return true
-    }
-
-    /** Touches belong to the standby view: it tells taps from scrolls, works the zones, and only
-     *  reports a tap outside them (see onTapOutside), which is what ends this screen. */
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean = super.dispatchTouchEvent(event)
 }
 
 /** The same as Android's screen saver. Interactive, so that the zones and the dome can be tapped;

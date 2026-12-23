@@ -420,7 +420,7 @@
     <string name="standby_name">Muse standby</string>
     <string name="standby_next">Next alarm: %1$s</string>
     <string name="standby_call">On a call with Muse: the microphone is on</string>
-    <string name="standby_open">Standby screen</string>
+    <string name="standby_open">Terminal mode</string>
     <string name="standby_pill_prompt">点这里和 Muse 说话</string>
     <string name="standby_cal_none">今天没有其他安排</string>
     <string name="standby_cal_no_permission">日历未授权</string>
