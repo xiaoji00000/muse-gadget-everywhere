@@ -423,6 +423,8 @@
     <string name="standby_call">On a call with Muse: the microphone is on</string>
     <string name="standby_open">Terminal mode</string>
     <string name="standby_pill_prompt">点这里和 Muse 说话</string>
+    <string name="standby_voice_release_send">松开发送</string>
+    <string name="standby_pin_hint">屏幕已固定 · 长按时钟 3 秒退出</string>
     <string name="standby_cal_none">今天没有其他安排</string>
     <string name="standby_cal_no_permission">日历未授权</string>
     <string name="standby_cal_tomorrow">明天：%1$s</string>

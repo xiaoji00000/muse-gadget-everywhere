@@ -15,6 +15,8 @@
     <color name="mumu_aqua">#A9DCD8</color>
     <color name="mumu_aqua_night">#83ABA8</color>
     <color name="mumu_ink">#17323A</color>
+    <!-- The voice hold's cancel red, dark enough to read on the aqua dome. -->
+    <color name="mumu_cancel">#B3261E</color>
     <color name="ok">#4ADE80</color>
     <color name="warn">#FBBF24</color>
     <color name="bad">#F87171</color>
