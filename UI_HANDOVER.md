@@ -133,10 +133,11 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
 - **`setFocus(target)` is the only zone-transition entry point.** It animates the
   emphasis over 260 ms, resets both wings' scroll to the top, and re-arms the
   idle return. The one idle countdown (`idleBack`, armed by `resetIdle()`) is
-  state-aware: a wing settles to the clock at 60 s, the clock falls to the
-  resting level after another 60 s, a reply is closed at 90 s — and it is
-  disarmed entirely while the dome records or an answer is owed, so neither
-  state can fall to rest.
+  state-aware: the standby, in any state, falls straight to the resting level
+  after 20 s untouched (stage 5.3 - a wing no longer settles at the clock
+  first), a reply or a conversation is closed at 90 s - and it is disarmed
+  entirely while the dome records or an answer is owed, so neither state can
+  fall to rest.
 - **The dome hold is the voice door** (`beginVoicePress()` / `finishVoicePress()`).
   A hold on the dome band (the system's long-press timeout) records in place:
   the wake word pauses (`WakeWord.VOICE_NOTE`), a `VoiceNoteRecorder` runs (its
@@ -182,6 +183,12 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
 - Taps: `tapAt(x, y)` — dome → the unread card as a reply (nothing unread:
   the tap is spent; **no chat screen opens**); calendar zone toggles S1 (and
   requests the calendar permission); board zone toggles S2; clock zone → S0.
+  A **double tap** (two clean taps within 300 ms and 48 dp of each other) in a
+  standby state drops the screen straight to the resting level (stage 5.3): it
+  is told apart at the second tap, which never reaches `tapAt`; the first tap
+  has already done its own work. One exception: a double tap starting on the
+  dome with an unread card - the first tap opens the reply, and the second
+  closes it, as any tap in the reply state does.
   A tap outside every zone fires `onTapOutside` (the activity host ignores it
   since stage 4.1; the dream host ignores it too).
 - Gestures: `dispatchTouchEvent()` classifies every gesture first — travel past
@@ -260,11 +267,20 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   permission (`REQUEST_CODE = 4711`). No permission is a normal state: degrade
   gracefully, never block the screen on it.
 - `BoardDataProvider` (`BoardData.kt`): `countdowns(context): List<String>` and
-  `progress(context): List<String>` feed the board zone. The only implementation
-  today is `EmptyBoardData` (both empty — the data channel is a later stage), so
-  the board falls back to the next alarm and the week number. A real provider
-  plugs in behind this interface. **Never hardcode personal dates or progress
-  into code**; they belong in the data channel.
+  `progress(context): List<String>` feed the board zone. The live provider is
+  `RemoteBoardData` (stage 5.3): a tiny JSON file, `board.json`, kept on this
+  repo's **`board-data` branch** (the repo is public, so the raw URL needs no
+  token) and fetched about every 30 min into an on-device cache:
+  `{ "generated_at": "yyyy-MM-dd", "lines": [ { "label": "...", "value": "..." } ] }`,
+  at most four lines. The board renders each line as two dim columns (label,
+  value) above the device's own lines; a file whose generated day is more than
+  36 h old gets a dimmer stale marker (「数据旧 · MM-DD」) above the rows instead
+  of being hidden. No cache or an unparsable file - the fetch failing is a
+  normal state - and the board is the fallback alone: the next alarm and the
+  week number. A file that does not parse never replaces the cache.
+  `EmptyBoardData` stays as the empty provider. The file is rewritten by a
+  Muse-side daily job, not by hand for a release. **Never hardcode personal
+  dates or progress into code**; they belong in the data channel.
 - `Alarms.next(context)`: the device's next alarm, shown on the board.
 
 ## Do not touch
