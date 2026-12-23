@@ -192,6 +192,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val idleBack = Runnable { setFocus(Focus.CLOCK) }
 
     private val calRect = RectF(); private val clockRect = RectF(); private val boardRect = RectF(); private val domeRect = RectF()
+    private val domeBand = RectF()
+    private var clockShiftX = 0f
     private var wanderX = 0f; private var wanderY = 0f
     private var shortSide = 0
 
@@ -226,6 +228,13 @@ class StandbyView(context: Context) : ViewGroup(context) {
         clockZone.content.addView(date)
         microphone = addLine(clockZone, 16f, 13f, Role.ACCENT)
         connection = addLine(clockZone, 14f, 11f, Role.SECONDARY)
+        // The clock block reads as one centred column: each line spans the zone and
+        // centres its text, and onLayout shifts the whole block by clockShiftX so it
+        // centres on the screen itself, not on the middle zone the wings leave it.
+        for (line in listOf(clock, date, microphone, connection)) {
+            line.gravity = Gravity.CENTER
+            line.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
         dome.orientation = LinearLayout.VERTICAL
         dome.gravity = Gravity.CENTER_HORIZONTAL
         dome.background = domeBackground
@@ -259,6 +268,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
         zone.content.addView(view)
         zone.lines += ZoneLine(view, fullSp, dimSp, role, detail)
+        return view
+    }
+
+    /** A board line: the board hugs the right edge, so its lines span the zone and set
+     *  their text against the right, mirroring the calendar against the left. */
+    private fun addBoardLine(fullSp: Float, dimSp: Float, role: Role, maxLines: Int = 1, detail: Boolean = false): TextView {
+        val view = addLine(boardZone, fullSp, dimSp, role, maxLines, detail)
+        view.gravity = Gravity.END
+        view.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         return view
     }
 
@@ -296,6 +314,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val domeH = minOf(w, h) * 0.27f
         val zonesH = (h - domeH) - top - context.dp(8)
         domeRect.set((w - domeW) / 2f, h - domeH, (w + domeW) / 2f, h.toFloat())
+        // The dome's hit area is the whole band along the bottom, not the dome's own
+        // rectangle: the full width, and a little above the arc, so a tap anywhere
+        // along the bottom counts as the dome. Like the zone rects it is kept
+        // untranslated; tapAt takes the wander off the touch for all of them alike.
+        domeBand.set(0f, domeRect.top - context.dp(12), w.toFloat(), h.toFloat())
         if (w >= h) {
             val calW = areaW * lerp(0.22f, 0.44f, emphasis.getValue(Focus.CALENDAR))
             val boardW = areaW * lerp(0.28f, 0.44f, emphasis.getValue(Focus.BOARD))
@@ -309,6 +332,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
             clockRect.set(left, top + calH, left + areaW, top + calH + clockH)
             boardRect.set(left, top + calH + clockH, left + areaW, top + zonesH)
         }
+        // How far the clock zone's centre sits from the screen's: its block is shifted
+        // back by this much in onLayout, so the clock centres on the screen even
+        // though the wings take unequal shares on either side of it.
+        clockShiftX = w / 2f - (clockRect.left + clockRect.right) / 2f
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -316,6 +343,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         layoutChild(clockZone.root, clockRect)
         layoutChild(boardZone.root, boardRect)
         layoutChild(dome, domeRect)
+        for (i in 0 until clockContent.childCount) clockContent.getChildAt(i).translationX = clockShiftX
         place()
     }
 
@@ -417,7 +445,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private fun rebuildBoard(locked: Boolean) {
         boardZone.clear()
-        addLine(boardZone, 13f, 11f, Role.SECONDARY).text = context.getString(R.string.standby_board)
+        addBoardLine(13f, 11f, Role.SECONDARY).text = context.getString(R.string.standby_board)
         val lines = mutableListOf<Pair<String, Role>>()
         // External lines first (empty until the board data channel lands), then what the device knows.
         EmptyBoardData.countdowns(context).forEach { lines += it to Role.PRIMARY }
@@ -428,7 +456,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
         lines += context.getString(R.string.standby_week, Calendar.getInstance().get(Calendar.WEEK_OF_YEAR)) to Role.SECONDARY
         lines.forEachIndexed { index, (text, role) ->
-            addLine(boardZone, 17f, 13f, role, maxLines = 2, detail = index >= SUMMARY_LINES).text = text
+            addBoardLine(17f, 13f, role, maxLines = 2, detail = index >= SUMMARY_LINES).text = text
         }
     }
 
@@ -447,10 +475,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         domeDot.background = dot(if (unread) ink else scaled(ink, 0.4f))
     }
 
+    /** The dome's hit test, in untranslated coordinates (the caller has taken the
+     *  wander off the touch, exactly as for the zone rects, so the test follows the
+     *  dome wherever the wander has carried it): the whole band along the bottom. */
+    private fun domeHit(px: Float, py: Float) = domeBand.contains(px, py)
+
     /** A tap somewhere on the screen, in this view's coordinates. True when it landed on a zone or the dome. */
     internal fun tapAt(x: Float, y: Float): Boolean {
         val px = x - wanderX; val py = y - wanderY
-        if (domeRect.contains(px, py)) { noteTouch(); openChat(); return true }
+        if (domeHit(px, py)) { noteTouch(); openChat(); return true }
         if (Hardware.isLocked(context)) return false   // locked: summaries only, details wait for the system unlock
         return when {
             calRect.contains(px, py) -> {
@@ -575,7 +608,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             }
         }
         val clockE = emphasis.getValue(Focus.CLOCK)
-        if (shortSide > 0) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, lerp(shortSide * 0.085f, shortSide * 0.20f, clockE))
+        if (shortSide > 0) clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, lerp(shortSide * 0.105f, shortSide * 0.24f, clockE))
         clock.setTextColor(colorFor(Role.PRIMARY, clockE, night))
         fitClockText()
     }
