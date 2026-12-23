@@ -431,6 +431,7 @@
     <string name="standby_cal_tomorrow">明天：%1$s</string>
     <string name="standby_all_day">全天</string>
     <string name="standby_board">看板</string>
+    <string name="standby_board_stale">数据旧 · %1$s</string>
     <string name="standby_week">第 %1$d 周</string>
     <string name="standby_no_card">Don\'t keep Muse\'s last card on the standby screen</string>
 </resources>
