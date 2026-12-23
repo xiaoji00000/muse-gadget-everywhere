@@ -358,6 +358,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
      *  clock first; the clock left alone drops to the resting level. */
     private val idleBack = Runnable {
         when {
+            convShown -> exitConversation()
             // Reading ends back at the clock state; the zones' own countdown is re-armed by exitReply.
             replyShown -> exitReply()
             voiceActive() || awaitLine != null -> Unit   // never rest mid-conversation (resetIdle does not arm here anyway)
@@ -409,7 +410,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
             val line = awaitLine ?: return
             if (!line.pending) {
                 awaitLine = null
-                showReply(line.text, fresh = true)
+                // Reading the conversation back, the reply lands in the column
+                // itself; the reply state is only for the standby screen.
+                if (convShown) { refreshConversation(); resetIdle() } else showReply(line.text, fresh = true)
                 return
             }
             if (SystemClock.elapsedRealtime() > awaitDeadline) { awaitLine = null; resetIdle(); return }
@@ -428,6 +431,25 @@ class StandbyView(context: Context) : ViewGroup(context) {
     /** The first card seen after attach only sets the baseline; a later, different one is news. */
     private var replyCardBaseline = false
     private var replyCardShown: LastCard.Card? = null
+
+    // The conversation, read back on this screen (stage 5.1): an upward swipe on
+    // the clock state opens the whole transcript in the reading column; the dome
+    // shrinks to a small head at the bottom that still takes a hold to record.
+    private val convScroll: ScrollView
+    private val convColumn: LinearLayout
+    private val convRect = RectF()
+    private var convShown = false
+    private var convT = 0f
+    private var convAnimator: ValueAnimator? = null
+    private var convSignature = ""
+    private var convFollow = true
+    private val convTicker = object : Runnable {
+        override fun run() {
+            if (!convShown) return
+            refreshConversation()
+            postDelayed(this, CONV_TICK_MS)
+        }
+    }
 
     /** A three-second hold on the clock zone. Only the terminal activity sets this (its way
      *  out of the screen pin); the screen saver leaves it null. */
@@ -470,6 +492,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private val observer: () -> Unit = { refresh() }
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
+    /** The wander's quiet beat: re-place every few seconds, each step under a pixel. */
+    private val wanderTick = object : Runnable { override fun run() { place(); postDelayed(this, WANDER_TICK_MS) } }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -532,12 +556,23 @@ class StandbyView(context: Context) : ViewGroup(context) {
             visibility = View.GONE
             addView(replyColumn, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
+        // The conversation column: the reply column's wider family - every line
+        // of the transcript, his in aqua bubbles, Muse's as large body text.
+        convColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        convScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            visibility = View.GONE
+            addView(convColumn, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setOnScrollChangeListener { _, _, _, _, _ -> convFollow = !canScrollVertically(1) }
+        }
         restClock.visibility = View.GONE
         batteryRing.visibility = View.GONE
         for (zone in zones.values) addView(zone.root)
         addView(dome)
         addView(batteryRing)
         addView(replyScroll)
+        addView(convScroll)
         addView(restClock)
         rebuildCalendar()
         rebuildBoard(locked = false)
@@ -578,6 +613,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         measureZone(boardZone.root, boardRect)
         measureZone(dome, domeRect)
         measureZone(replyScroll, replyRect)
+        measureZone(convScroll, convRect)
         measureZone(restClock, clockRect)
         measureZone(batteryRing, batteryRect)
     }
@@ -601,10 +637,14 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // bottom edge; the zones end a breath above its arc. For recording the dome grows
         // upward from the same base (domeGrow), over the zones' lower reaches; the zones
         // keep the ungrown height, so nothing jumps when it settles back.
-        val domeW = w * 0.58f
         val domeH = minOf(w, h) * 0.27f
+        // Reading the conversation back, the dome shrinks to a small head at
+        // the bottom (its hold still records; grown from the small base it
+        // grows proportionally further). The zones keep the full dome's height.
+        val domeW = w * lerp(0.58f, 0.20f, convT)
+        val domeBaseH = domeH * lerp(1f, 0.48f, convT)
         val zonesH = (h - domeH) - top - context.dp(8)
-        val grownH = domeH * (1f + 0.85f * domeGrow)
+        val grownH = domeBaseH * (1f + lerp(0.85f, 1.5f, convT) * domeGrow)
         domeRect.set((w - domeW) / 2f, h - grownH, (w + domeW) / 2f, h.toFloat())
         // The dome's hit area is the whole band along the bottom, not the dome's own
         // rectangle: the full width, and a little above the arc, so a tap anywhere
@@ -638,13 +678,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // clock's strip to a breath above the dome; the clock zone itself glides to
         // a shallow strip across the top as replyT runs.
         replyRect.set(w * 0.20f, top + minOf(w, h) * 0.17f + context.dp(6), w * 0.80f, h - domeH - context.dp(8))
-        if (replyT > 0f) {
+        convRect.set(w * 0.20f, top + minOf(w, h) * 0.17f + context.dp(6), w * 0.80f, h - domeBaseH - context.dp(8))
+        val readT = maxOf(replyT, convT)
+        if (readT > 0f) {
             val stripTop = top
             val stripBottom = top + minOf(w, h) * 0.17f
-            clockRect.left = lerp(clockRect.left, left, replyT)
-            clockRect.right = lerp(clockRect.right, left + areaW, replyT)
-            clockRect.top = lerp(clockRect.top, stripTop, replyT)
-            clockRect.bottom = lerp(clockRect.bottom, stripBottom, replyT)
+            clockRect.left = lerp(clockRect.left, left, readT)
+            clockRect.right = lerp(clockRect.right, left + areaW, readT)
+            clockRect.top = lerp(clockRect.top, stripTop, readT)
+            clockRect.bottom = lerp(clockRect.bottom, stripBottom, readT)
             clockShiftX = w / 2f - (clockRect.left + clockRect.right) / 2f
         }
     }
@@ -655,6 +697,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         layoutChild(boardZone.root, boardRect)
         layoutChild(dome, domeRect)
         layoutChild(replyScroll, replyRect)
+        layoutChild(convScroll, convRect)
         layoutChild(restClock, clockRect)
         layoutChild(batteryRing, batteryRect)
         for (i in 0 until clockContent.childCount) clockContent.getChildAt(i).translationX = clockShiftX
@@ -665,12 +708,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
         view.layout(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); resetIdle() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); removeCallbacks(wanderTick); post(wanderTick); resetIdle() }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); removeCallbacks(peekBack); removeCallbacks(awaitPoll); removeCallbacks(voiceTicker)
+        removeCallbacks(tick); removeCallbacks(wanderTick); removeCallbacks(convTicker); removeCallbacks(peekBack); removeCallbacks(awaitPoll); removeCallbacks(voiceTicker)
         idleHandler.removeCallbacks(idleBack); animator?.cancel()
-        domeGrowAnimator?.cancel(); wingsAnimator?.cancel(); replyAnimator?.cancel(); replyFadeAnimator?.cancel(); restDriftAnimator?.cancel()
+        domeGrowAnimator?.cancel(); wingsAnimator?.cancel(); replyAnimator?.cancel(); replyFadeAnimator?.cancel(); restDriftAnimator?.cancel(); convAnimator?.cancel()
         disarmDomeLongPress(); disarmClockLongPress()
         // A recording that loses its screen is discarded, never sent, and the wake word is given back its microphone.
         if (voiceRecorder != null || voiceStarting) { voiceRecorder?.cancel(); voiceRecorder = null; voiceStarting = false; pressHeld = false; WakeWord.resume(WakeWord.VOICE_NOTE) }
@@ -698,6 +741,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         refreshBoard(locked)
         refreshDome(locked)
         refreshBattery(isNight())
+        if (convShown) refreshConversation()
         applyEmphasis()
         applyVisibility()
         place()
@@ -818,7 +862,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         if (!replyCardBaseline) {
             replyCardBaseline = true
             replyCardShown = card
-        } else if (card != null && unread && card !== replyCardShown && !replyShown && awaitLine == null) {
+        } else if (card != null && unread && card !== replyCardShown && !replyShown && !convShown && awaitLine == null) {
             replyCardShown = card
             showReply(cardText(card), fresh = true, card = card)
         }
@@ -866,10 +910,16 @@ class StandbyView(context: Context) : ViewGroup(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x; downY = event.y; gestured = false
-                if (replyShown) {
+                if (replyShown || convShown) {
                     // Reading: a touch restarts the reading deadline. A drag scrolls
                     // the column (the children get it below); only a clean tap closes.
                     noteTouch()
+                    if (convShown && !voiceActive() && !pressHeld && domeLongPress == null && clockLongPress == null) {
+                        // The small dome head still takes a hold to record.
+                        domeLongFired = false; clockLongFired = false
+                        armDomeLongPress(event.x, event.y)
+                        armClockLongPress(event.x, event.y)
+                    }
                 } else if (resting) {
                     // The touch that wakes the screen only wakes it: it does not also
                     // switch a zone, open the dome or read as a tap outside. One
@@ -895,7 +945,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
                 if (pressHeld || voiceActive()) {
                     // Holding the dome: travel is the cancel gesture, not a drag.
                     updateSlideCancel(event.y)
-                } else if (!replyShown && !resting) {
+                } else if (!replyShown && !convShown && !resting) {
                     if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
                     if (gestured) noteTouch()
                     // A press on the dome is not given up for a tremble: only travel past
@@ -903,8 +953,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
                     // is exactly the cancel gesture, so the recording never starts.
                     if (domeLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmDomeLongPress()
                     if (clockLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmClockLongPress()
-                } else if (replyShown) {
+                } else if (replyShown || convShown) {
                     if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
+                    if (convShown && domeLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmDomeLongPress()
+                    if (convShown && clockLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmClockLongPress()
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -914,6 +966,17 @@ class StandbyView(context: Context) : ViewGroup(context) {
                 else if (pressHeld || voiceActive()) finishVoicePress(send = !releaseCancel)
                 else if (domeLongFired) domeLongFired = false
                 else if (clockLongFired) clockLongFired = false
+                else if (convShown) {
+                    if (!gestured) {
+                        // A clean tap: on the small dome it is spent (its conversation
+                        // is the hold); outside the column it closes the reading.
+                        val px = event.x - wanderX; val py = event.y - wanderY
+                        if (!domeHit(px, py) && !convRect.contains(px, py)) exitConversation()
+                    } else if (convScroll.scrollY <= 0 && event.y - downY > context.dp(48)) {
+                        // Pulled down past the top of the transcript: back to the clock.
+                        exitConversation()
+                    }
+                }
                 else if (replyShown) { if (!gestured) exitReply() }
                 else if (gestured) swipe(event.x - downX, event.y - downY)
                 else if (!tapAt(event.x, event.y)) onTapOutside?.invoke()
@@ -944,6 +1007,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val minFling = ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
         val travel = context.dp(48).toFloat()
         if (Hardware.isLocked(context)) return
+        // Up, on the clock state: the conversation opens for reading back. (The
+        // wings keep their sideways swipes; their vertical drags are scrolls.)
+        if (abs(dy) > abs(dx) && dy < -travel && abs(tracker.yVelocity) > minFling) {
+            if (focus == Focus.CLOCK && !convShown) showConversation()
+            return
+        }
         if (abs(dx) > abs(dy) && abs(dx) > travel && abs(tracker.xVelocity) > minFling) {
             when (focus) {
                 Focus.CLOCK -> setFocus(if (dx > 0) Focus.CALENDAR else Focus.BOARD)
@@ -1156,7 +1225,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     }
 
     private fun applyWingFade() {
-        val a = (1f - wingsOut) * (1f - replyT)
+        val a = (1f - wingsOut) * (1f - replyT) * (1f - convT)
         for (zone in listOf(calendarZone, boardZone)) {
             zone.root.alpha = a
             if (!resting) zone.root.visibility = if (a <= 0f) View.GONE else View.VISIBLE
@@ -1261,6 +1330,164 @@ class StandbyView(context: Context) : ViewGroup(context) {
         resetIdle()
     }
 
+    /** The conversation, opened by an upward swipe on the clock state: the clock
+     *  glides to its strip, the wings fade, the dome shrinks to its small head,
+     *  and the whole transcript stands in the reading column, newest at the end.
+     *  A reading state of this same screen - no chat screen opens. */
+    private fun showConversation() {
+        if (convShown || replyShown || resting || voiceActive() || pressHeld) return
+        if (Hardware.isLocked(context)) return
+        convShown = true
+        convSignature = ""
+        convFollow = true
+        refreshConversation()
+        resetIdle()
+        removeCallbacks(convTicker); post(convTicker)
+        convAnimator?.cancel()
+        val from = convT
+        convAnimator = ValueAnimator.ofFloat(from, 1f).apply {
+            duration = (320 * (1f - from)).toLong().coerceAtLeast(100)
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener {
+                convT = it.animatedValue as Float
+                convScroll.alpha = convT
+                applyWingFade()
+                applyEmphasis()
+                applyVisibility()
+                requestLayout()
+            }
+            start()
+        }
+        applyVisibility()
+        // Land on the newest line once the glide has laid the column out.
+        convScroll.postDelayed({ if (convShown && convFollow) convScroll.scrollTo(0, convColumn.height) }, 360)
+    }
+
+    /** Back to the clock state: the column settles away, the dome and the wings return. */
+    private fun exitConversation() {
+        if (!convShown) return
+        convShown = false
+        removeCallbacks(convTicker)
+        convAnimator?.cancel()
+        val from = convT
+        convAnimator = ValueAnimator.ofFloat(from, 0f).apply {
+            duration = (280 * from).toLong().coerceAtLeast(100)
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener {
+                convT = it.animatedValue as Float
+                convScroll.alpha = convT
+                applyWingFade()
+                applyEmphasis()
+                applyVisibility()
+                requestLayout()
+            }
+            start()
+        }
+        applyVisibility()
+        resetIdle()
+    }
+
+    /** Rebuilds the transcript column when the conversation has moved. The
+     *  reader's place is kept: a reader at the end follows new lines down; a
+     *  reader scrolled up to re-read is left where they are. */
+    private fun refreshConversation() {
+        val lines = ChatModel.lines
+        val signature = lines.joinToString("|") { "${it.seq}:${it.text.hashCode()}:${it.pending}:${it.failed}" }
+        if (signature == convSignature) return
+        convSignature = signature
+        val follow = convFollow
+        convColumn.removeAllViews()
+        if (lines.isEmpty()) {
+            convColumn.addView(Ui.bodyText(context, 15f).apply {
+                text = context.getString(R.string.standby_conv_empty)
+                setTextColor(context.getColor(R.color.ink_dim))
+                setPadding(0, context.dp(16), 0, 0)
+            })
+        }
+        for (line in lines) convColumn.addView(if (line.mine) convBubble(line) else convReply(line))
+        if (follow) convScroll.post { convScroll.scrollTo(0, convColumn.height) }
+    }
+
+    /** Muse's line in the conversation column: the reading column's own shape -
+     *  an aqua dot beside large body text. A line still owed, or a failure, is a
+     *  small note standing in the same column. */
+    private fun convReply(line: ChatLine): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(12); bottomMargin = context.dp(12) }
+        }
+        row.addView(View(context).apply {
+            setBackgroundResource(R.drawable.dot_aqua)
+            layoutParams = LinearLayout.LayoutParams(context.dp(9), context.dp(9)).apply { topMargin = context.dp(10); marginEnd = context.dp(12) }
+        })
+        val note = line.failed || (line.pending && line.parts.isEmpty())
+        row.addView(Ui.bodyText(context, if (note) 14f else 20f).apply {
+            text = line.text
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            if (note) {
+                setLineSpacing(0f, 1.3f)
+                setTextColor(context.getColor(if (line.failed) R.color.bad else R.color.ink_dim))
+            } else {
+                setLineSpacing(0f, 1.45f)
+                setTextColor(context.getColor(R.color.ink))
+            }
+        })
+        return row
+    }
+
+    /** His line: the aqua bubble, right-aligned. A voice note keeps the shape
+     *  the chat page gives it - the wave glyph and its length - because the
+     *  line itself carries no transcript, only the note's seconds. */
+    private fun convBubble(line: ChatLine): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(6); bottomMargin = context.dp(6) }
+        }
+        val seconds = voiceSeconds(line.text)
+        if (seconds == null) {
+            row.addView(Ui.bodyText(context, 20f).apply {
+                text = line.text
+                setBackgroundResource(R.drawable.bubble_mine_aqua)
+                setPadding(context.dp(16), context.dp(11), context.dp(16), context.dp(11))
+                maxWidth = (resources.displayMetrics.widthPixels * 0.5f).toInt()
+                setLineSpacing(0f, 1.3f)
+                setTextColor(context.getColor(R.color.mumu_ink))
+            })
+            return row
+        }
+        val bubble = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bubble_mine_aqua)
+            setPadding(context.dp(16), context.dp(11), context.dp(16), context.dp(11))
+        }
+        bubble.addView(WaveformView(context).apply {
+            color = context.getColor(R.color.mumu_ink)
+            layoutParams = LinearLayout.LayoutParams(context.dp(84), context.dp(24)).apply { marginEnd = context.dp(12) }
+        })
+        bubble.addView(Ui.bodyText(context, 20f).apply {
+            text = line.text
+            setTextColor(context.getColor(R.color.mumu_ink))
+        })
+        row.addView(bubble)
+        return row
+    }
+
+    /** The seconds in a voice note's line, or null when the line is not one - the
+     *  chat page's probe: the line's text is the chat_voice_line format filled in. */
+    private fun voiceSeconds(text: String): Int? {
+        val probe = context.getString(R.string.chat_voice_line, 424242)
+        val marker = "424242"
+        val at = probe.indexOf(marker)
+        if (at < 0) return null
+        val prefix = probe.substring(0, at)
+        val suffix = probe.substring(at + marker.length)
+        if (text.length <= prefix.length + suffix.length || !text.startsWith(prefix) || !text.endsWith(suffix)) return null
+        return text.substring(prefix.length, text.length - suffix.length).trim().toIntOrNull()
+    }
+
     private fun setFocus(target: Focus) {
         if (target != focus) {
             focus = target
@@ -1293,7 +1520,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private fun resetIdle() {
         idleHandler.removeCallbacks(idleBack)
         if (resting || voiceActive() || awaitLine != null) return
-        idleHandler.postDelayed(idleBack, if (replyShown) REPLY_IDLE_MS else IDLE_MS)
+        idleHandler.postDelayed(idleBack, if (replyShown || convShown) REPLY_IDLE_MS else IDLE_MS)
     }
 
     /** The resting level: the wings and the dome go away, the clock and the date
@@ -1302,7 +1529,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
      *  Each entry wears the next of the clock's five resting faces, faded in, and
      *  starts the wide resting drift. */
     private fun enterRest() {
-        if (resting || replyShown || voiceActive() || awaitLine != null) return
+        if (resting || replyShown || convShown || voiceActive() || awaitLine != null) return
         resting = true
         restStyle = (restStyle + 1) % REST_STYLES
         restStyleApplied = -1   // force the new face on
@@ -1372,6 +1599,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // The resting screen is clock and date only: the battery ring never rests.
         if (resting) batteryRing.visibility = View.GONE
         replyScroll.visibility = if (replyT > 0f) View.VISIBLE else View.GONE
+        convScroll.visibility = if (convT > 0f) View.VISIBLE else View.GONE
+        // The small dome head keeps only its wave; its text row returns while it records.
+        val domeRowGone = convT > 0.5f && !voiceActive()
+        domeText.visibility = if (domeRowGone) View.GONE else View.VISIBLE
+        domeDot.visibility = if (domeRowGone) View.GONE else View.VISIBLE
         for ((zoneFocus, zone) in zones) {
             zone.root.visibility = if (resting && zoneFocus != Focus.CLOCK) View.GONE else View.VISIBLE
             for (line in zone.lines) {
@@ -1379,7 +1611,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
                     resting -> zoneFocus == Focus.CLOCK && line.view === dateLine
                     // Reading, the clock zone keeps only the clock itself, in its strip;
                     // its small lines go once the glide is half done, not at its first frame.
-                    replyT > 0.5f && zoneFocus == Focus.CLOCK -> false
+                    maxOf(replyT, convT) > 0.5f && zoneFocus == Focus.CLOCK -> false
                     else -> (!line.detail || focus == zoneFocus) && line.view.text.isNotEmpty()
                 }
                 line.view.visibility = if (wanted) View.VISIBLE else View.GONE
@@ -1401,8 +1633,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val clockE = emphasis.getValue(Focus.CLOCK)
         if (shortSide > 0) {
             var size = lerp(shortSide * 0.105f, shortSide * 0.24f, clockE)
-            // Reading, the clock is a small strip at the top: its size glides down with replyT.
-            if (replyT > 0f) size = lerp(size, shortSide * 0.085f, replyT)
+            // Reading, the clock is a small strip at the top: its size glides down with the reading.
+            val readT = maxOf(replyT, convT)
+            if (readT > 0f) size = lerp(size, shortSide * 0.085f, readT)
             clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
         }
         clock.setTextColor(colorFor(Role.PRIMARY, clockE, night))
@@ -1484,11 +1717,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         return hour >= 23 || hour < 7
     }
 
-    private fun place(minute: Long = System.currentTimeMillis() / 60_000) {
+    private fun place() {
         if (width == 0 || height == 0) return
         val travelX = maxOf(context.dp(10), width / 40); val travelY = maxOf(context.dp(10), height / 40)
-        wanderX = wander(minute, 7, travelX).toFloat()
-        wanderY = wander(minute, 11, travelY).toFloat()
+        // W1: the wander is a continuous glide, not a step a minute - the place is
+        // worked out from the time itself and re-placed every few seconds by the
+        // wander ticker, so each move is under a pixel and no jump ever shows.
+        val nowMs = System.currentTimeMillis()
+        wanderX = wanderSmooth(nowMs, WANDER_HALF_X_MS, travelX)
+        wanderY = wanderSmooth(nowMs, WANDER_HALF_Y_MS, travelY)
         for ((zoneFocus, zone) in zones) {
             // The clock zone carries the resting drift on top of the wander; the
             // wings and the dome keep the ordinary one, so their hit tests (which
@@ -1503,6 +1740,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
         restClock.translationY = wanderY + restAnimY
         replyScroll.translationX = wanderX
         replyScroll.translationY = wanderY + (1f - replyT) * context.dp(28)
+        convScroll.translationX = wanderX
+        convScroll.translationY = wanderY + (1f - convT) * context.dp(28)
     }
 
     companion object {
@@ -1518,6 +1757,21 @@ class StandbyView(context: Context) : ViewGroup(context) {
         /** The resting drift changes its ground this often, and takes this long to glide there. */
         private const val REST_SLOT_MS = 5 * 60_000L
         private const val REST_DRIFT_MS = 4_000L
+        /** The conversation column's live-update beat while it is open. */
+        private const val CONV_TICK_MS = 600L
+        /** The ordinary wander's new beat: re-placed this often, each step under a
+         *  pixel, with the same grounds and round trips as the stepped wander had
+         *  (seven minutes across and back in fourteen; eleven in twenty-two). */
+        private const val WANDER_TICK_MS = 3_000L
+        private const val WANDER_HALF_X_MS = 7 * 60_000L
+        private const val WANDER_HALF_Y_MS = 11 * 60_000L
+
+        /** Where the continuous wander is at [nowMs]: a triangle over [room],
+         *  [halfMs] to the far end and the same back, with no steps in it. */
+        internal fun wanderSmooth(nowMs: Long, halfMs: Long, room: Int): Float {
+            val phase = (nowMs % (2 * halfMs)).toFloat() / halfMs
+            return room * (if (phase < 1f) phase else 2f - phase)
+        }
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
