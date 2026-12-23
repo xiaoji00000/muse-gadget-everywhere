@@ -12,14 +12,20 @@ and the parts you must not touch. Everything else you need is in the code itself
 - App label: 「Mumu 终端」. applicationId: `ai.muse.gadgeteverywhere.andor` (set in
   `app/build.gradle.kts`) — different from upstream, so this build coexists with the
   stock app on the same phone.
-- The product is one landscape screen with four states:
-  - **S0 clock** (centre, the resting state), **S1 calendar** (left wing emphasised),
-    **S2 board** (right wing emphasised), **S3 chat** (a separate full-screen activity).
-  - Exactly one state is emphasised at a time; the other zones stay present at a dimmer
+- The product is one landscape screen. Its zones: **S0 clock** (centre), **S1 calendar**
+  (left wing emphasised), **S2 board** (right wing emphasised) — and, since stage 5,
+  two full-screen states of the standby itself: **recording** (the dome grown, a voice
+  note being held) and **reply** (Muse's answer read in a centred column). The chat
+  activity still exists, but the standby no longer opens it; it is a fallback reached
+  from the control screen's navigation only.
+  - Exactly one zone is emphasised at a time; the other zones stay present at a dimmer
     palette step. De-emphasis is done with colour steps — **never alpha, never blur**
     (a deliberate design rule; blurred/dimmed-by-transparency clocks tested badly).
-  - Zone positions are fixed. Do not swap zone sides, do not animate zones to new
-    positions; the only motion is the built-in anti-burn-in micro-shift (`wander()`).
+    State *transitions* (recording, reply) do animate alpha and size over 250–400 ms;
+    that is motion between states, not a way of dimming a resting zone.
+  - Zone positions are fixed. Do not swap zone sides; the only positional motion is
+    the built-in anti-burn-in micro-shift (`wander()`), plus the resting level's wide
+    drift (below).
 
 ## Build, CI, signing, release — the full pipeline
 
@@ -58,50 +64,107 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
 
 - `StandbyView` (a `ViewGroup`) hosts everything; `StandbyActivity` shows it as a
   page and `StandbyDream` as the system screen saver. Same view, two hosts.
-- Four children: `calendarZone` (root is a `ScrollView` around a column),
-  `clockZone` (plain column, centred), `boardZone` (root is a `ScrollView`),
-  and the bottom `pill` (Muse's latest card line + unread dot; tap opens chat).
+- Children: `calendarZone` (root is a `ScrollView` around a column), `clockZone`
+  (plain column, centred), `boardZone` (root is a `ScrollView`), the bottom **dome**
+  (a Mumu-aqua half-ellipse: waveform glyph, latest card line, unread dot — and the
+  voice terminal's one control), the reply column (`replyScroll`, hidden until a
+  reply is read), and `restClock` (the resting clock's drawn faces, hidden unless a
+  drawn resting style is active).
 - Layout: `computeRects()` derives the zone rectangles from the `emphasis` map —
   base shares are calendar 22 / clock 50 / board 28; an emphasised wing grows to
-  44, borrowed from the clock only. Portrait degrades to a vertical stack.
+  44, borrowed from the clock only. Portrait degrades to a vertical stack. Two
+  animated factors bend the layout: `domeGrow` (the dome grows upward for
+  recording; the zones keep the ungrown height) and `replyT` (the clock zone
+  glides to a shallow strip across the top; the reply column takes the middle
+  60% of the width between the strip and the dome).
 - Colour: three palettes are encoded per `Role` (PRIMARY / SECONDARY / ACCENT) in
   the `palettes` map as `[day presence, day full, night presence, night full]`;
   `applyEmphasis()` interpolates text sizes and colours with `ArgbEvaluator`
   (`colorFor()`), and `fitClockText()` shrinks the clock if it would overflow its
-  zone. Night (23:00–07:00) switches the quiet zones to the dark-red steps.
-- Content: `rebuildCalendar()`, `rebuildBoard()`, `refreshPill()` rebuild line
+  zone. Night (23:00–07:00) takes the same grey scale one step darker. The screen's
+  one colour is the dome's Mumu aqua.
+- Content: `rebuildCalendar()`, `rebuildBoard()`, `refreshDome()` rebuild line
   lists; lines are `ZoneLine`s with a `detail` flag — detail lines only show while
   their zone is emphasised (`applyVisibility()`). `refresh()` runs on a 5 s tick.
 - Anti-burn-in: `place()` / `wander()` micro-shift, applied as translation on the
-  zone roots (independent of the wings' internal `scrollY`).
+  zone roots (independent of the wings' internal `scrollY`). The **resting level**
+  adds a wide drift on the clock zone only: a pseudo-random ground (seeded by the
+  five-minute slot, up to a seventh of the screen in either direction) that the
+  clock glides to over four seconds. Hit tests subtract only the ordinary wander,
+  and the resting screen takes no hits but the waking touch, so the drift never
+  disturbs them; the full state keeps the ordinary wander alone.
+- **Resting clock faces.** The resting level rotates five faces, advancing at every
+  entry, all at the resting dim step (0.28 day / 0.16 night of the face's base
+  colour — never brighter): 0 thin white (the standby's own), 1 thin warm ivory,
+  2 an aqua outline (stroke only), 3 a system serif in warm grey, 4 a dot matrix.
+  Faces 2 and 4 are drawn by `RestClockView` on canvas (a 3×5 dot font lives
+  there); the rest only restyle the `TextClock`. No font files are bundled.
 
 ### State machine and gesture interface — `Standby.kt`
 
-- States are the private enum `Focus { CLOCK, CALENDAR, BOARD }` (= S0 / S1 / S2).
-- **`setFocus(target)` is the only state-transition entry point.** It animates the
+- Zone states are the private enum `Focus { CLOCK, CALENDAR, BOARD }` (= S0 / S1 / S2).
+- **`setFocus(target)` is the only zone-transition entry point.** It animates the
   emphasis over 260 ms, resets both wings' scroll to the top, and re-arms the
-  60 s idle return (`idleBack` → `setFocus(Focus.CLOCK)`).
-- **`openChat()` is the S3 entry point** (starts `ChatActivity`). Keep both
-  functions as the single doors; wire any new UI affordance through them.
-- Taps: `tapAt(x, y)` — pill → chat; calendar zone toggles S1 (and requests the
-  calendar permission); board zone toggles S2; clock zone → S0. A tap outside
-  every zone fires `onTapOutside` (the activity host finishes; the dream host
-  ignores it).
+  idle return. The one idle countdown (`idleBack`, armed by `resetIdle()`) is
+  state-aware: a wing settles to the clock at 60 s, the clock falls to the
+  resting level after another 60 s, a reply is closed at 90 s — and it is
+  disarmed entirely while the dome records or an answer is owed, so neither
+  state can fall to rest.
+- **The dome hold is the voice door** (`beginVoicePress()` / `finishVoicePress()`).
+  A hold on the dome band (the system's long-press timeout) records in place:
+  the wake word pauses (`WakeWord.VOICE_NOTE`), a `VoiceNoteRecorder` runs (its
+  real RMS level drives the dome's waveform), the dome grows (`domeGrow`) and
+  the wings fade (`wingsOut`, shared with the reply's fade via `applyWingFade()`).
+  Sliding the held finger up past 70 dp arms the cancel (hint turns red,
+  `R.string.chat_voice_release_cancel`; the dome reddens); lifting sends through
+  `ChatModel.sendVoice` — the chat page's own send path — or discards through
+  the recorder's `cancel()` (temp file deleted, no draft). A lift that comes
+  while the microphone is still being freed is kept as `releasePending` and
+  finishes the note the moment the recording starts. Guards are the chat
+  page's: not while locked, not during a call, not while `ChatModel.busy`,
+  and without the microphone permission the hold only asks for it — a grant
+  is not a press. The reply is watched for on the conversation line the send
+  made (`awaitLine`, polled; two-minute give-up).
+- **The reply state** (`showReply()` / `exitReply()`): entered by a finished
+  voice reply or by a card that has just arrived (the first card seen after
+  attach is only a baseline). The text sits in the reading column (the chat
+  reading column's shape: aqua dot, 20 sp body, 1.45 line height, scrollable);
+  a fresh reply starts in `mumu_aqua` and settles to white over 2.5 s. A tap
+  anywhere closes it; drags scroll the column. While resting, a new card
+  still lights the dome for 15 s (the peek), and a touch on the lit dome
+  opens that card as a reply instead of only waking the screen.
+- Taps: `tapAt(x, y)` — dome → the unread card as a reply (nothing unread:
+  the tap is spent; **no chat screen opens**); calendar zone toggles S1 (and
+  requests the calendar permission); board zone toggles S2; clock zone → S0.
+  A tap outside every zone fires `onTapOutside` (the activity host ignores it
+  since stage 4.1; the dream host ignores it too).
 - Gestures: `dispatchTouchEvent()` classifies every gesture first — travel past
   the touch slop is a drag, a tap is a lift without travel. Drags belong to the
   wing `ScrollView`s; a drag ending as a fling goes to `swipe(dx, dy)`:
-  S0 swipe right → S1, swipe left → S2; S1 swipe left → S0; S2 swipe right → S0;
-  upward fling starting on the clock zone → `openChat()`. While the device is
-  locked, taps and swipes change nothing (summaries only).
-- Muse's latest card rides `LastCard` (in the same file); the pill shows its
+  S0 swipe right → S1, swipe left → S2; S1 swipe left → S0; S2 swipe right → S0.
+  Swipes are off while recording or reading. While the device is locked, taps
+  and swipes change nothing (summaries only).
+- **Terminal pinning.** `StandbyActivity` (only) calls `startLockTask()` on
+  resume: pinned, the status bar cannot be pulled down and other apps'
+  notifications stay out. The way out is a **three-second hold on the clock
+  zone** (`StandbyView.onClockLongPress` → `stopLockTask()` + `finish()`); a
+  small hint line names it for a few seconds when the pin engages. Pinning
+  needs the system's own "app pinning" setting — without it the call fails
+  and the activity stays the plain immersive screen (Back/Home leave). The
+  dream is never pinned. If you change the terminal, keep this exit working.
+- Muse's latest card rides `LastCard` (in the same file); the dome shows its
   first line and an unread dot.
 
 ### Chat — `ChatPage.kt` + `ChatActivity.kt`
 
-- `ChatActivity` is the standalone full-screen chat (S3): it hosts
+- `ChatActivity` is the standalone full-screen chat: it hosts
   `ChatPage(activity, standalone = true)`. `ControlActivity` hosts the same page
   with `standalone = false` as a fallback inside its navigation. **One rendering
-  implementation, two hosts — do not fork the chat UI per host.**
+  implementation, two hosts — do not fork the chat UI per host.** Since stage 5
+  the standby never opens it (the dome hold and the reply column replaced the
+  old doors); it stays as the typed-conversation fallback. The standby's voice
+  notes still send through this page's own machinery — `ChatModel.sendVoice`,
+  `ChatPage.micGranted` / `ChatPage.requestMic` — so keep that path intact.
 - `ChatPage.build()` assembles, top to bottom: the presence strip (non-standalone
   only: time + next event + connection state), the bubble list in its own
   `ScrollView` (`bubbleRow()`; bubbles are `res/drawable/bubble_mine.xml` and
