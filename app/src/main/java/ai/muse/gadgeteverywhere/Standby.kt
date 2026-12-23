@@ -1155,7 +1155,6 @@ class StandbyView(context: Context) : ViewGroup(context) {
         applyVisibility()
         resetIdle()
     }
-    }
 
     private fun setFocus(target: Focus) {
         if (target != focus) {
