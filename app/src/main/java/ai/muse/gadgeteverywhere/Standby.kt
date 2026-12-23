@@ -547,7 +547,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_MOVE -> {
                 velocityTracker?.addMovement(event)
                 if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
-                if (gestured) { disarmDomeLongPress(); noteTouch() }
+                if (gestured) noteTouch()
+                // A press on the dome is not given up for a tremble: only travel past
+                // the slide-to-cancel threshold disarms it - and upward, that travel
+                // is exactly the cancel gesture, so the chat never opens.
+                if (domeLongPress != null && (abs(event.x - downX) > context.dp(70) || abs(event.y - downY) > context.dp(70))) disarmDomeLongPress()
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)

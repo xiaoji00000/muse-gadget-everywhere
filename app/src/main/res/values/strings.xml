@@ -346,6 +346,7 @@
     <string name="chat_voice_stop">停止并发送</string>
     <string name="chat_voice_cancel">取消</string>
     <string name="chat_voice_recording">录音中… %1$d 秒</string>
+    <string name="chat_voice_release_cancel">松开取消</string>
     <string name="chat_voice_line">（语音，%1$d 秒）</string>
     <string name="chat_voice_mic_stopped">麦克风已停止。</string>
     <string name="chat_voice_busy">等 Muse 回复完再录。</string>

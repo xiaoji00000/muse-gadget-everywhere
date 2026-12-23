@@ -333,6 +333,13 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     /** The screen was opened by the standby dome's long press and the microphone still
      *  has to be asked for: the answer to that ask must not start a recording alone. */
     private var voiceOnEntry = false
+    /** Hold-to-talk slid up past the cancel threshold: lifting the finger now
+     *  discards the note instead of sending it (the WeChat gesture). */
+    private var holdWillCancel = false
+    /** A cancel released while the microphone was still being freed: the recording
+     *  the press started is to be discarded the moment it exists. */
+    private var holdCancelPending = false
+    private var holdDownY = 0f
     private var recordButton: Button? = null
     private var dictateButton: Button? = null
     /** This page opened the speech screen, or is about to. */
@@ -348,7 +355,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     private val ticker = object : Runnable {
         override fun run() {
             val r = recorder ?: return
-            timeLabel?.text = activity.getString(R.string.chat_voice_recording, (r.elapsedMs / 1000).toInt())
+            timeLabel?.text = activity.getString(if (holdWillCancel) R.string.chat_voice_release_cancel else R.string.chat_voice_recording, (r.elapsedMs / 1000).toInt())
             timeLabel?.postDelayed(this, 250)
         }
     }
@@ -364,6 +371,8 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         const val REQUEST_MIC = 62
         private const val STRIP_REFRESH_MS = 30_000L
         private const val IDLE_MS = 90_000L
+        /** Slide up this far while holding to talk and the note is cancelled. */
+        private const val HOLD_CANCEL_DP = 70
 
         /** Asks for the microphone; device tests replace these so no system dialog appears. */
         @Volatile var requestMic: (Activity) -> Unit = { it.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQUEST_MIC) }
@@ -551,13 +560,27 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
                 if (shownMic != true) return@setOnLongClickListener false
                 holdToTalk = true
                 voiceHeld = true
+                holdWillCancel = false; holdCancelPending = false
                 startRecording()
                 true
             }
             input.setOnTouchListener { _, event ->
-                if (voiceHeld && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
-                    voiceHeld = false
-                    if (recorder != null) finishRecording(send = true) else holdToTalk = false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> holdDownY = event.rawY
+                    MotionEvent.ACTION_MOVE -> if (voiceHeld) updateHoldCancel(event.rawY)
+                    MotionEvent.ACTION_UP -> if (voiceHeld) {
+                        voiceHeld = false
+                        if (recorder != null) finishRecording(send = !holdWillCancel)
+                        else if (holdWillCancel) holdCancelPending = true   // the microphone is still being freed; the press's verdict stands
+                        else holdToTalk = false
+                        holdWillCancel = false
+                    }
+                    MotionEvent.ACTION_CANCEL -> if (voiceHeld) {
+                        // The gesture was taken away mid-press: nothing is sent.
+                        voiceHeld = false
+                        if (recorder != null) finishRecording(send = false) else holdToTalk = false
+                        holdWillCancel = false
+                    }
                 }
                 false
             }
@@ -914,6 +937,23 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         return text.substring(prefix.length, text.length - suffix.length).trim().toIntOrNull()
     }
 
+    /** Slide-to-cancel while holding to talk: past the threshold the recording line
+     *  turns red and reads release-to-cancel; sliding back inside restores it. The
+     *  ticker speaks for the line while recording, so it reads the same state. */
+    private fun updateHoldCancel(rawY: Float) {
+        val cancel = holdDownY - rawY > activity.dp(HOLD_CANCEL_DP)
+        if (cancel == holdWillCancel) return
+        holdWillCancel = cancel
+        val label = timeLabel ?: return
+        if (cancel) {
+            label.text = activity.getString(R.string.chat_voice_release_cancel)
+            label.setTextColor(activity.getColor(R.color.bad))
+        } else {
+            label.setTextColor(activity.getColor(R.color.ink_dim))
+            recorder?.let { label.text = activity.getString(R.string.chat_voice_recording, (it.elapsedMs / 1000).toInt()) }
+        }
+    }
+
     /** Tap to start; the button row changes to Stop and send / Cancel. Needs the microphone permission, and Hey Muse to let go of the microphone. */
     private fun startRecording() {
         if (recorder != null || model.busy || !callFree()) return
@@ -922,8 +962,9 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
             if (recorder != null) return@pause   // a second tap
             if (free && !model.busy && callFree() && record()) {
                 // Hold-to-talk, with the finger already up while the microphone was being
-                // freed: the press is over, so the note ends (and sends) at once.
-                if (holdToTalk && !voiceHeld) activity.runOnUiThread { if (recorder != null) finishRecording(send = true) }
+                // freed: the press is over, so the note ends at once - sent, unless the
+                // press had slid up to cancel, in which case it is discarded.
+                if (holdToTalk && !voiceHeld) activity.runOnUiThread { if (recorder != null) finishRecording(send = !holdCancelPending) }
                 return@pause
             }
             WakeWord.resume(WakeWord.VOICE_NOTE)
@@ -968,14 +1009,14 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         if (!granted) { showImageNote(activity.getString(R.string.chat_voice_permission)); return }
         // A hold-to-talk press ended at the permission dialog (the finger had to lift to answer
         // it): do not start a recording nobody is holding any more. The next hold records.
-        if (holdToTalk && !voiceHeld) { holdToTalk = false; return }
+        if (holdToTalk && !voiceHeld) { holdToTalk = false; holdCancelPending = false; return }
         startRecording()
     }
 
     private fun finishRecording(send: Boolean) {
         val r = recorder ?: return
         recorder = null
-        holdToTalk = false; voiceHeld = false
+        holdToTalk = false; voiceHeld = false; holdWillCancel = false; holdCancelPending = false
         val seconds = ((r.elapsedMs + 500) / 1000).toInt().coerceAtLeast(1)
         val wav = if (send) r.stop() else { r.cancel(); null }
         WakeWord.resume(WakeWord.VOICE_NOTE)
@@ -994,7 +1035,7 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
     fun cancelRecording() {
         val r = recorder
         recorder = null
-        holdToTalk = false; voiceHeld = false
+        holdToTalk = false; voiceHeld = false; holdWillCancel = false; holdCancelPending = false
         r?.cancel()
         WakeWord.resume(WakeWord.VOICE_NOTE)
         if (r == null) return
