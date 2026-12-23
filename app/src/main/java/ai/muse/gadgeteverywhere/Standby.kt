@@ -502,8 +502,6 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     private val observer: () -> Unit = { refresh() }
     private val tick = object : Runnable { override fun run() { refresh(); postDelayed(this, 5000) } }
-    /** The wander's quiet beat: re-place every few seconds, each step under a pixel. */
-    private val wanderTick = object : Runnable { override fun run() { place(); postDelayed(this, WANDER_TICK_MS) } }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -728,10 +726,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
         view.layout(rect.left.toInt(), rect.top.toInt(), rect.right.toInt(), rect.bottom.toInt())
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); removeCallbacks(wanderTick); post(wanderTick); resetIdle() }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); WakeWord.observe(observer); CallSession.observe(observer); tick.run(); resetIdle() }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(tick); removeCallbacks(wanderTick); removeCallbacks(convTicker); removeCallbacks(peekBack); removeCallbacks(awaitPoll); removeCallbacks(voiceTicker)
+        removeCallbacks(tick); removeCallbacks(convTicker); removeCallbacks(peekBack); removeCallbacks(awaitPoll); removeCallbacks(voiceTicker)
         idleHandler.removeCallbacks(idleBack); animator?.cancel()
         domeGrowAnimator?.cancel(); wingsAnimator?.cancel(); replyAnimator?.cancel(); replyFadeAnimator?.cancel(); restDriftAnimator?.cancel(); convAnimator?.cancel()
         disarmDomeLongPress(); disarmClockLongPress()
@@ -752,10 +750,20 @@ class StandbyView(context: Context) : ViewGroup(context) {
             WakeWord.sign() == WakeWord.Sign.LISTENING -> context.getString(R.string.wake_listening)
             else -> null
         })
-        // Resting, the drift changes its ground every few minutes: a new slot, a new place.
+        // Resting, a new five-minute slot teleports the drift to its next
+        // ground and takes the next of the clock's faces at the same instant
+        // (stage 5.2): a whole rest no longer wears one face - it changes
+        // with every move.
         if (resting) {
             val slot = System.currentTimeMillis() / REST_SLOT_MS
-            if (slot != restSlot) { restSlot = slot; val (tx, ty) = restTarget(slot); animateRestDrift(tx, ty, REST_DRIFT_MS) }
+            if (slot != restSlot) {
+                restSlot = slot
+                val (tx, ty) = restTarget(slot)
+                restDriftAnimator?.cancel()
+                restAnimX = tx; restAnimY = ty
+                restStyle = (restStyle + 1) % REST_STYLES
+                restStyleApplied = -1   // force the new face on
+            }
         }
         refreshCalendar()
         refreshBoard(locked)
@@ -1582,7 +1590,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
         restClock.animate().alpha(1f).setDuration(450).start()
         restSlot = System.currentTimeMillis() / REST_SLOT_MS
         val (tx, ty) = restTarget(restSlot)
-        animateRestDrift(tx, ty, REST_DRIFT_MS)
+        restDriftAnimator?.cancel()
+        restAnimX = tx; restAnimY = ty
     }
 
     private fun exitRest() {
@@ -1610,7 +1619,9 @@ class StandbyView(context: Context) : ViewGroup(context) {
         return tx to ty
     }
 
-    /** Glides the resting drift to a new ground over a few seconds - never a jump. */
+    /** The resting drift's one remaining glide: folding back to the ordinary
+     *  wander as the screen wakes. Inside the rest the drift teleports instead
+     *  (enterRest and the slot change in refresh). */
     private fun animateRestDrift(tx: Float, ty: Float, ms: Long) {
         restDriftAnimator?.cancel()
         val sx = restAnimX; val sy = restAnimY
@@ -1760,12 +1771,16 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private fun place() {
         if (width == 0 || height == 0) return
         val travelX = maxOf(context.dp(10), width / 40); val travelY = maxOf(context.dp(10), height / 40)
-        // W1: the wander is a continuous glide, not a step a minute - the place is
-        // worked out from the time itself and re-placed every few seconds by the
-        // wander ticker, so each move is under a pixel and no jump ever shows.
-        val nowMs = System.currentTimeMillis()
-        wanderX = wanderSmooth(nowMs, WANDER_HALF_X_MS, travelX)
-        wanderY = wanderSmooth(nowMs, WANDER_HALF_Y_MS, travelY)
+        // Teleport (stage 5.2, replacing the W1 continuous glide): the wander
+        // holds one pseudo-random ground per five-minute slot - seeded by the
+        // slot, anywhere within the travel in either direction - and jumps to
+        // the next outright. No glide, no steps; place() runs on the refresh
+        // tick, so a new slot is taken within seconds of its boundary. The hit
+        // tests subtract whatever ground is current, exactly as before.
+        val wanderSlot = System.currentTimeMillis() / WANDER_SLOT_MS
+        val wanderRandom = java.util.Random(wanderSlot * 1_000_003L + 91L)
+        wanderX = (wanderRandom.nextFloat() * 2f - 1f) * travelX
+        wanderY = (wanderRandom.nextFloat() * 2f - 1f) * travelY
         for ((zoneFocus, zone) in zones) {
             // The clock zone carries the resting drift on top of the wander; the
             // wings and the dome keep the ordinary one, so their hit tests (which
@@ -1794,24 +1809,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         private const val REPLY_FADE_MS = 2_500L
         private const val CLOCK_HOLD_MS = 3_000L
         private const val REST_STYLES = 5
-        /** The resting drift changes its ground this often, and takes this long to glide there. */
+        /** The resting drift changes its ground this often - and teleports
+         *  there, taking the next of the clock's faces with it (stage 5.2). */
         private const val REST_SLOT_MS = 5 * 60_000L
-        private const val REST_DRIFT_MS = 4_000L
         /** The conversation column's live-update beat while it is open. */
         private const val CONV_TICK_MS = 600L
-        /** The ordinary wander's new beat: re-placed this often, each step under a
-         *  pixel, with the same grounds and round trips as the stepped wander had
-         *  (seven minutes across and back in fourteen; eleven in twenty-two). */
-        private const val WANDER_TICK_MS = 3_000L
-        private const val WANDER_HALF_X_MS = 7 * 60_000L
-        private const val WANDER_HALF_Y_MS = 11 * 60_000L
-
-        /** Where the continuous wander is at [nowMs]: a triangle over [room],
-         *  [halfMs] to the far end and the same back, with no steps in it. */
-        internal fun wanderSmooth(nowMs: Long, halfMs: Long, room: Int): Float {
-            val phase = (nowMs % (2 * halfMs)).toFloat() / halfMs
-            return room * (if (phase < 1f) phase else 2f - phase)
-        }
+        /** The ordinary wander's slot: one pseudo-random ground per slot,
+         *  jumped to outright (stage 5.2 teleport, replacing the stage 5.1
+         *  continuous glide; the slot boundary is the resting drift's too). */
+        private const val WANDER_SLOT_MS = 5 * 60_000L
 
         /** Where it is at [minute] within [room]: to the far end in [steps] minutes, and back. */
         internal fun wander(minute: Long, steps: Int, room: Int): Int {
