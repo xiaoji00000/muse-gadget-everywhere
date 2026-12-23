@@ -684,19 +684,29 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // back by this much in onLayout, so the clock centres on the screen even
         // though the wings take unequal shares on either side of it.
         clockShiftX = w / 2f - (clockRect.left + clockRect.right) / 2f
+        val standbyShiftX = clockShiftX
         // The reply: the column takes the middle 60% of the width, from below the
         // clock's strip to a breath above the dome; the clock zone itself glides to
         // a shallow strip across the top as replyT runs.
         replyRect.set(w * 0.20f, top + minOf(w, h) * 0.17f + context.dp(6), w * 0.80f, h - domeH - context.dp(8))
-        convRect.set(w * 0.20f, top + minOf(w, h) * 0.17f + context.dp(6), w * 0.80f, h - domeBaseH - context.dp(8))
-        val readT = maxOf(replyT, convT)
-        if (readT > 0f) {
+        // The conversation (stage 5.2): the clock steps aside into a narrow rail
+        // on the left instead, so the column takes the screen's full height -
+        // from the top edge down to a breath above the small dome head.
+        convRect.set(w * 0.20f, top, w * 0.80f, h - domeBaseH - context.dp(8))
+        if (convT > 0f) {
+            val railW = minOf(minOf(w, h) * 0.22f, w * 0.18f)
+            clockRect.left = lerp(clockRect.left, left, convT)
+            clockRect.right = lerp(clockRect.right, left + railW, convT)
+            clockRect.top = lerp(clockRect.top, top, convT)
+            clockRect.bottom = lerp(clockRect.bottom, top + zonesH, convT)
+            clockShiftX = lerp(standbyShiftX, 0f, convT)
+        } else if (replyT > 0f) {
             val stripTop = top
             val stripBottom = top + minOf(w, h) * 0.17f
-            clockRect.left = lerp(clockRect.left, left, readT)
-            clockRect.right = lerp(clockRect.right, left + areaW, readT)
-            clockRect.top = lerp(clockRect.top, stripTop, readT)
-            clockRect.bottom = lerp(clockRect.bottom, stripBottom, readT)
+            clockRect.left = lerp(clockRect.left, left, replyT)
+            clockRect.right = lerp(clockRect.right, left + areaW, replyT)
+            clockRect.top = lerp(clockRect.top, stripTop, replyT)
+            clockRect.bottom = lerp(clockRect.bottom, stripBottom, replyT)
             clockShiftX = w / 2f - (clockRect.left + clockRect.right) / 2f
         }
     }
@@ -1359,10 +1369,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
         resetIdle()
     }
 
-    /** The conversation, opened by an upward swipe on the clock state: the clock
-     *  glides to its strip, the wings fade, the dome shrinks to its small head,
-     *  and the whole transcript stands in the reading column, newest at the end.
-     *  A reading state of this same screen - no chat screen opens. */
+    /** The conversation, opened by an upward swipe that starts on the dome: the
+     *  clock steps aside into its rail on the left, the wings fade, the dome
+     *  shrinks to its small head, and the whole transcript stands in the reading
+     *  column at the screen's full height, newest at the end. A reading state of
+     *  this same screen - no chat screen opens. */
     private fun showConversation() {
         if (convShown || replyShown || resting || voiceActive() || pressHeld) return
         if (Hardware.isLocked(context)) return
