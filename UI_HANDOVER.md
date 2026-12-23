@@ -14,8 +14,10 @@ and the parts you must not touch. Everything else you need is in the code itself
   stock app on the same phone.
 - The product is one landscape screen. Its zones: **S0 clock** (centre), **S1 calendar**
   (left wing emphasised), **S2 board** (right wing emphasised) — and, since stage 5,
-  two full-screen states of the standby itself: **recording** (the dome grown, a voice
-  note being held) and **reply** (Muse's answer read in a centred column). The chat
+  three full-screen states of the standby itself: **recording** (the dome grown, a voice
+  note being held), **reply** (Muse's answer read in a centred column) and, since
+  stage 5.1, **conversation** (the whole transcript read back in the same column,
+  opened by an upward swipe on the clock state). The chat
   activity still exists, but the standby no longer opens it; it is a fallback reached
   from the control screen's navigation only.
   - Exactly one zone is emphasised at a time; the other zones stay present at a dimmer
@@ -86,22 +88,28 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
 - Content: `rebuildCalendar()`, `rebuildBoard()`, `refreshDome()` rebuild line
   lists; lines are `ZoneLine`s with a `detail` flag — detail lines only show while
   their zone is emphasised (`applyVisibility()`). `refresh()` runs on a 5 s tick.
-- Anti-burn-in: `place()` / `wander()` micro-shift, applied as translation on the
-  zone roots (independent of the wings' internal `scrollY`). The **resting level**
+- Anti-burn-in: `place()` micro-shift, applied as translation on the zone
+  roots (independent of the wings' internal `scrollY`). Since stage 5.1 the
+  ordinary wander is continuous (`wanderSmooth()`): the place is computed from
+  the time itself and re-placed every three seconds by the wander ticker, each
+  step under a pixel - the same grounds and round trips as the old
+  minute-stepped `wander()` (kept for reference), but no jump ever shows. The **resting level**
   adds a wide drift on the clock zone only: a pseudo-random ground (seeded by the
   five-minute slot, up to a seventh of the screen in either direction) that the
   clock glides to over four seconds. Hit tests subtract only the ordinary wander,
   and the resting screen takes no hits but the waking touch, so the drift never
   disturbs them; the full state keeps the ordinary wander alone.
 - **Battery ring.** A small widget-style ring in the bottom-left corner (the empty
-  ground under the calendar wing): a thin dark-grey track, an aqua arc as long as
-  the charge, the percentage small inside it. It is standby furniture only — it
+  ground under the calendar wing): 40 dp across, a thin dark-grey track, an aqua
+  arc as long as the charge, the percentage small inside it - everything drawn a
+  step dimmer than the standby's own palette steps. It is standby furniture only — it
   rides the same wander translation as the zones and the dome, fades out with the
   wings for recording and reply, and never shows at the resting level. Data comes
   from the sticky `ACTION_BATTERY_CHANGED` broadcast read on the refresh tick
-  (`refreshBattery()`, no receiver registered). While charging the arc breathes
-  (a slow alpha cycle in `BatteryRingView`); at 20% or under it turns the cancel
-  red; night takes the night aqua. Colours are handed in by the standby at its
+  (`refreshBattery()`, no receiver registered). The ring is static: charging
+  changes nothing on it - no breathing, no blinking anywhere. At 20% or under it
+  turns the cancel red, dimmed like the rest of the ring; night takes the
+  night aqua. Colours are handed in by the standby at its
   own steps — the ring only draws.
 - **Resting clock faces.** The resting level rotates five faces, advancing at every
   entry, all at the resting dim step (0.28 day / 0.16 night of the face's base
@@ -143,6 +151,19 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   anywhere closes it; drags scroll the column. While resting, a new card
   still lights the dome for 15 s (the peek), and a touch on the lit dome
   opens that card as a reply instead of only waking the screen.
+- **The conversation state** (`showConversation()` / `exitConversation()`, stage
+  5.1): an upward swipe on the clock state opens the whole transcript
+  (`ChatModel.lines`, the same lines the reply state watches) in the reading
+  column - his lines as aqua bubbles (a voice note as the wave glyph and its
+  seconds; the line carries no transcript), Muse's as 20 sp body text with the
+  aqua dot. The clock glides to its strip and the dome shrinks to a small head
+  whose hold records exactly as on the standby (slide-up cancel included);
+  sending stays in the state and the reply lands in the column. The column
+  rebuilds on a 600 ms ticker when the conversation moves, following the tail
+  unless the reader has scrolled up. Exits: a pull down past the top of the
+  list, a tap outside the column, or 90 s idle. It is separate from the reply
+  state: a reply arriving at the standby still opens the reply state, and
+  while the conversation is open, arrivals land in the column instead.
 - Taps: `tapAt(x, y)` — dome → the unread card as a reply (nothing unread:
   the tap is spent; **no chat screen opens**); calendar zone toggles S1 (and
   requests the calendar permission); board zone toggles S2; clock zone → S0.
@@ -152,8 +173,9 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   the touch slop is a drag, a tap is a lift without travel. Drags belong to the
   wing `ScrollView`s; a drag ending as a fling goes to `swipe(dx, dy)`:
   S0 swipe right → S1, swipe left → S2; S1 swipe left → S0; S2 swipe right → S0.
-  Swipes are off while recording or reading. While the device is locked, taps
-  and swipes change nothing (summaries only).
+  S0 swipe **up** → the conversation state (below). Swipes are off while
+  recording or reading. While the device is locked, taps and swipes change
+  nothing (summaries only).
 - **Terminal pinning.** `StandbyActivity` (only) calls `startLockTask()` on
   resume: pinned, the status bar cannot be pulled down and other apps'
   notifications stay out. The way out is a **three-second hold on the clock
