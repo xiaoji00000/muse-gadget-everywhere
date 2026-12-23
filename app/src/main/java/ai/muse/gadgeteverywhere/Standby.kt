@@ -832,11 +832,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
     }
 
     private fun refreshBoard(locked: Boolean) {
+        RemoteBoardData.maybeFetch(context)   // throttled inside; the board rebuilds when the cache lands
         val alarm = Alarms.next(context)
         val signature = listOf(
             alarm?.at?.toString().orEmpty(), alarm?.label.orEmpty(), locked.toString(),
             Calendar.getInstance().get(Calendar.WEEK_OF_YEAR).toString(),
-            EmptyBoardData.countdowns(context).joinToString(), EmptyBoardData.progress(context).joinToString(),
+            RemoteBoardData.cachedJson(context),
         ).joinToString("|")
         if (signature != boardSignature) { boardSignature = signature; rebuildBoard(locked); applyEmphasis(); applyVisibility() }
     }
@@ -844,18 +845,61 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private fun rebuildBoard(locked: Boolean) {
         boardZone.clear()
         addBoardLine(13f, 11f, Role.SECONDARY).text = context.getString(R.string.standby_board)
+        var shown = 0   // summary slots used; the rest of the board is detail, as before
+        // The data channel first (stage 5.3): each line as two dim columns, label and
+        // value, with a stale file marked above them. No snapshot - nothing fetched
+        // yet, or the fetch failed - and the board is the device's own lines alone.
+        val snapshot = RemoteBoardData.snapshot(context)
+        if (snapshot != null) {
+            if (snapshot.stale) {
+                addBoardLine(11f, 10f, Role.SECONDARY).text =
+                    context.getString(R.string.standby_board_stale, snapshot.generatedDay)
+            }
+            snapshot.lines.forEach { line ->
+                addBoardRow(line.label, line.value, detail = shown >= SUMMARY_LINES)
+                shown++
+            }
+        }
         val lines = mutableListOf<Pair<String, Role>>()
-        // External lines first (empty until the board data channel lands), then what the device knows.
-        EmptyBoardData.countdowns(context).forEach { lines += it to Role.PRIMARY }
-        EmptyBoardData.progress(context).forEach { lines += it to Role.SECONDARY }
         Alarms.next(context)?.let {
             val time = DateUtils.formatDateTime(context, it.at, DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_WEEKDAY or DateUtils.FORMAT_ABBREV_WEEKDAY)
             lines += context.getString(R.string.standby_next, listOf(time, if (locked) "" else it.label).filter { part -> part.isNotEmpty() }.joinToString(" · ")) to Role.PRIMARY
         }
         lines += context.getString(R.string.standby_week, Calendar.getInstance().get(Calendar.WEEK_OF_YEAR)) to Role.SECONDARY
         lines.forEachIndexed { index, (text, role) ->
-            addBoardLine(17f, 13f, role, maxLines = 2, detail = index >= SUMMARY_LINES).text = text
+            addBoardLine(17f, 13f, role, maxLines = 2, detail = shown + index >= SUMMARY_LINES).text = text
         }
+    }
+
+    /** One channel line on the board: the label dim at the row's start, the value at
+     *  its end - the board's two columns. Both halves are zone lines, so emphasis
+     *  sizes and colours them with the rest of the board, and visibility treats the
+     *  pair as one. */
+    private fun addBoardRow(label: String, value: String, detail: Boolean) {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val labelView = TextView(context).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            setPadding(0, context.dp(2), 0, 0)
+            text = label
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val valueView = TextView(context).apply {
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            gravity = Gravity.END
+            setPadding(context.dp(8), context.dp(2), 0, 0)
+            text = value
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        row.addView(labelView)
+        row.addView(valueView)
+        boardZone.content.addView(row)
+        boardZone.lines += ZoneLine(labelView, 15f, 12f, Role.SECONDARY, detail)
+        boardZone.lines += ZoneLine(valueView, 15f, 12f, Role.PRIMARY, detail)
     }
 
     private fun refreshDome(locked: Boolean) {
