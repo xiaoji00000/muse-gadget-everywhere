@@ -4,6 +4,8 @@ import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -13,6 +15,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -147,6 +150,76 @@ private class WaveformView(context: Context) : View(context) {
  *  TextClock's own, so the drawn faces keep the same measure as the typed ones; the view
  *  is laid out over the clock zone and shares its wander. A character with no dot glyph
  *  (a letter, say) is drawn as a narrow space — the resting format is digits and a colon. */
+/**
+ * The battery ring, in the phone-widget manner: a thin ring whose aqua arc is the
+ * charge itself - its length the percentage, the rest a dark grey track - with the
+ * number small inside it. The colours are handed in by the standby (its own steps:
+ * aqua, the cancel red at a low level, the dim ink), so the ring only draws. While
+ * the battery charges, the arc breathes - its alpha swells and settles on a slow
+ * cycle, driven by a light invalidate tick that runs only then.
+ */
+private class BatteryRingView(context: Context) : View(context) {
+    /** Charge, 0-100; a negative level draws nothing. */
+    var level = -1
+        set(value) { if (field != value) { field = value; invalidate() } }
+    var charging = false
+        set(value) { if (field != value) { field = value; if (value) kickBreath() else invalidate() } }
+    var arcColor: Int = Color.rgb(169, 220, 216)
+        set(value) { if (field != value) { field = value; invalidate() } }
+    var trackColor: Int = Color.rgb(52, 54, 62)
+        set(value) { if (field != value) { field = value; invalidate() } }
+    var textColor: Int = Color.rgb(155, 160, 174)
+        set(value) { if (field != value) { field = value; invalidate() } }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val oval = RectF()
+    private val breath = object : Runnable {
+        override fun run() {
+            if (!charging || !isAttachedToWindow) return
+            invalidate()
+            postDelayed(this, 160)
+        }
+    }
+
+    private fun kickBreath() { removeCallbacks(breath); if (charging && isAttachedToWindow) post(breath) }
+
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); kickBreath() }
+    override fun onDetachedFromWindow() { removeCallbacks(breath); super.onDetachedFromWindow() }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (level < 0 || width == 0 || height == 0) return
+        val stroke = context.dp(5).toFloat()
+        val inset = stroke / 2f + context.dp(2)
+        oval.set(inset, inset, width - inset, height - inset)
+        // The track: the whole circle, dark grey.
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = stroke
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.color = trackColor
+        paint.alpha = 255
+        canvas.drawArc(oval, 0f, 360f, false, paint)
+        // The charge: an arc from the top, as long as the level. Charging, it breathes.
+        if (level > 0) {
+            paint.color = arcColor
+            paint.alpha = if (charging) {
+                val t = (SystemClock.elapsedRealtime() % 2_800L) / 2_800f
+                (165f + 90f * Math.sin(t * 2f * Math.PI).toFloat()).toInt().coerceIn(0, 255)
+            } else 255
+            canvas.drawArc(oval, -90f, 3.6f * level, false, paint)
+        }
+        // The number, small, centred.
+        paint.style = Paint.Style.FILL
+        paint.color = textColor
+        paint.alpha = 255
+        paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        paint.textSize = context.dp(15).toFloat()
+        paint.textAlign = Paint.Align.CENTER
+        val fm = paint.fontMetrics
+        canvas.drawText(level.toString(), width / 2f, height / 2f - (fm.ascent + fm.descent) / 2f, paint)
+    }
+}
+
 private class RestClockView(context: Context) : View(context) {
     /** 2 = outline, 4 = dot matrix (the resting style numbers). */
     var mode = 2
@@ -382,6 +455,11 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var restStyle = 0
     private var restStyleApplied = -1
     private val restClock = RestClockView(context)
+    /** The battery ring in the bottom-left corner: standby furniture only - it rides
+     *  the wander with the zones and the dome, fades with the wings, and never rests. */
+    private val batteryRing = BatteryRingView(context)
+    private val batteryRect = RectF()
+    private var batteryKnown = false
     /** The resting drift: a slow, wide wander on top of the ordinary one, resting only. */
     private var restAnimX = 0f; private var restAnimY = 0f
     private var restSlot = Long.MIN_VALUE
@@ -469,8 +547,10 @@ class StandbyView(context: Context) : ViewGroup(context) {
             addView(replyColumn, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         restClock.visibility = View.GONE
+        batteryRing.visibility = View.GONE
         for (zone in zones.values) addView(zone.root)
         addView(dome)
+        addView(batteryRing)
         addView(replyScroll)
         addView(restClock)
         rebuildCalendar()
@@ -513,6 +593,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         measureZone(dome, domeRect)
         measureZone(replyScroll, replyRect)
         measureZone(restClock, clockRect)
+        measureZone(batteryRing, batteryRect)
     }
 
     private fun measureZone(view: View, rect: RectF) {
@@ -544,6 +625,12 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // along the bottom counts as the dome. Like the zone rects it is kept
         // untranslated; tapAt takes the wander off the touch for all of them alike.
         domeBand.set(0f, domeRect.top - context.dp(12), w.toFloat(), h.toFloat())
+        // The battery ring: bottom-left corner, in the empty ground under the calendar
+        // wing, clear of the centred dome. It is furniture, not a zone - computeRects
+        // only parks it; place() drifts it with everything else.
+        val ringSize = context.dp(62).toFloat()
+        val ringBottom = h - context.dp(20).toFloat()
+        batteryRect.set(left, ringBottom - ringSize, left + ringSize, ringBottom)
         if (w >= h) {
             val calW = areaW * lerp(0.22f, 0.44f, emphasis.getValue(Focus.CALENDAR))
             val boardW = areaW * lerp(0.28f, 0.44f, emphasis.getValue(Focus.BOARD))
@@ -583,6 +670,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         layoutChild(dome, domeRect)
         layoutChild(replyScroll, replyRect)
         layoutChild(restClock, clockRect)
+        layoutChild(batteryRing, batteryRect)
         for (i in 0 until clockContent.childCount) clockContent.getChildAt(i).translationX = clockShiftX
         place()
     }
@@ -623,6 +711,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         refreshCalendar()
         refreshBoard(locked)
         refreshDome(locked)
+        refreshBattery(isNight())
         applyEmphasis()
         applyVisibility()
         place()
@@ -1086,6 +1175,31 @@ class StandbyView(context: Context) : ViewGroup(context) {
             zone.root.alpha = a
             if (!resting) zone.root.visibility = if (a <= 0f) View.GONE else View.VISIBLE
         }
+        // The battery ring is standby furniture: it fades with the wings, is gone
+        // while resting (the resting screen is clock and date only), and stays
+        // hidden until the system has given a first reading.
+        batteryRing.alpha = a
+        batteryRing.visibility = if (resting || !batteryKnown || a <= 0f) View.GONE else View.VISIBLE
+    }
+
+    /** The battery, read off the system's sticky battery broadcast on the ordinary
+     *  refresh tick - no receiver is registered, nothing is held. The ring takes the
+     *  level, the charging state, and colours at the standby's own steps: the dome's
+     *  aqua for the arc (the cancel red when the level runs low), a dark grey track,
+     *  the dim ink for the number; night takes the arc one step darker. */
+    private fun refreshBattery(night: Boolean) {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        if (intent == null || level < 0 || scale <= 0) { batteryKnown = false; return }
+        batteryKnown = true
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+        batteryRing.level = level * 100 / scale
+        batteryRing.charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        batteryRing.arcColor = if (batteryRing.level <= 20) context.getColor(R.color.mumu_cancel)
+            else if (night) context.getColor(R.color.mumu_aqua_night) else context.getColor(R.color.mumu_aqua)
+        batteryRing.trackColor = if (night) Color.rgb(38, 40, 46) else Color.rgb(52, 54, 62)
+        batteryRing.textColor = context.getColor(R.color.ink_dim)
     }
 
     /** A reply to read, on this screen: the column fades and rises in, the wings fade
@@ -1264,6 +1378,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // peek at a card that has just arrived, which peekUntil times.
         val peeking = resting && SystemClock.elapsedRealtime() < peekUntil
         dome.visibility = if (resting && !peeking) View.GONE else View.VISIBLE
+        // The resting screen is clock and date only: the battery ring never rests.
+        if (resting) batteryRing.visibility = View.GONE
         replyScroll.visibility = if (replyT > 0f) View.VISIBLE else View.GONE
         for ((zoneFocus, zone) in zones) {
             zone.root.visibility = if (resting && zoneFocus != Focus.CLOCK) View.GONE else View.VISIBLE
@@ -1391,6 +1507,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
             zone.root.translationY = wanderY + if (drift) restAnimY else 0f
         }
         dome.translationX = wanderX; dome.translationY = wanderY
+        batteryRing.translationX = wanderX; batteryRing.translationY = wanderY
         restClock.translationX = wanderX + restAnimX
         restClock.translationY = wanderY + restAnimY
         replyScroll.translationX = wanderX

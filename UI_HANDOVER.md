@@ -93,6 +93,16 @@ All Kotlin lives in `app/src/main/java/ai/muse/gadgeteverywhere/`.
   clock glides to over four seconds. Hit tests subtract only the ordinary wander,
   and the resting screen takes no hits but the waking touch, so the drift never
   disturbs them; the full state keeps the ordinary wander alone.
+- **Battery ring.** A small widget-style ring in the bottom-left corner (the empty
+  ground under the calendar wing): a thin dark-grey track, an aqua arc as long as
+  the charge, the percentage small inside it. It is standby furniture only — it
+  rides the same wander translation as the zones and the dome, fades out with the
+  wings for recording and reply, and never shows at the resting level. Data comes
+  from the sticky `ACTION_BATTERY_CHANGED` broadcast read on the refresh tick
+  (`refreshBattery()`, no receiver registered). While charging the arc breathes
+  (a slow alpha cycle in `BatteryRingView`); at 20% or under it turns the cancel
+  red; night takes the night aqua. Colours are handed in by the standby at its
+  own steps — the ring only draws.
 - **Resting clock faces.** The resting level rotates five faces, advancing at every
   entry, all at the resting dim step (0.28 day / 0.16 night of the face's base
   colour — never brighter): 0 thin white (the standby's own), 1 thin warm ivory,
