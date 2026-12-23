@@ -163,7 +163,7 @@ private class BatteryRingView(context: Context) : View(context) {
     var level = -1
         set(value) { if (field != value) { field = value; invalidate() } }
     var charging = false
-        set(value) { if (field != value) { field = value; if (value) kickBreath() else invalidate() } }
+        set(value) { if (field != value) { field = value; invalidate() } }
     var arcColor: Int = Color.rgb(169, 220, 216)
         set(value) { if (field != value) { field = value; invalidate() } }
     var trackColor: Int = Color.rgb(52, 54, 62)
@@ -173,23 +173,11 @@ private class BatteryRingView(context: Context) : View(context) {
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val oval = RectF()
-    private val breath = object : Runnable {
-        override fun run() {
-            if (!charging || !isAttachedToWindow) return
-            invalidate()
-            postDelayed(this, 160)
-        }
-    }
-
-    private fun kickBreath() { removeCallbacks(breath); if (charging && isAttachedToWindow) post(breath) }
-
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); kickBreath() }
-    override fun onDetachedFromWindow() { removeCallbacks(breath); super.onDetachedFromWindow() }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (level < 0 || width == 0 || height == 0) return
-        val stroke = context.dp(5).toFloat()
+        val stroke = context.dp(3).toFloat()
         val inset = stroke / 2f + context.dp(2)
         oval.set(inset, inset, width - inset, height - inset)
         // The track: the whole circle, dark grey.
@@ -201,11 +189,9 @@ private class BatteryRingView(context: Context) : View(context) {
         canvas.drawArc(oval, 0f, 360f, false, paint)
         // The charge: an arc from the top, as long as the level. Charging, it breathes.
         if (level > 0) {
+            // Static, charging or not: the arc is the charge and nothing moves.
             paint.color = arcColor
-            paint.alpha = if (charging) {
-                val t = (SystemClock.elapsedRealtime() % 2_800L) / 2_800f
-                (165f + 90f * Math.sin(t * 2f * Math.PI).toFloat()).toInt().coerceIn(0, 255)
-            } else 255
+            paint.alpha = 255
             canvas.drawArc(oval, -90f, 3.6f * level, false, paint)
         }
         // The number, small, centred.
@@ -213,7 +199,7 @@ private class BatteryRingView(context: Context) : View(context) {
         paint.color = textColor
         paint.alpha = 255
         paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        paint.textSize = context.dp(15).toFloat()
+        paint.textSize = context.dp(11).toFloat()
         paint.textAlign = Paint.Align.CENTER
         val fm = paint.fontMetrics
         canvas.drawText(level.toString(), width / 2f, height / 2f - (fm.ascent + fm.descent) / 2f, paint)
@@ -628,7 +614,7 @@ class StandbyView(context: Context) : ViewGroup(context) {
         // The battery ring: bottom-left corner, in the empty ground under the calendar
         // wing, clear of the centred dome. It is furniture, not a zone - computeRects
         // only parks it; place() drifts it with everything else.
-        val ringSize = context.dp(62).toFloat()
+        val ringSize = context.dp(40).toFloat()
         val ringBottom = h - context.dp(20).toFloat()
         batteryRect.set(left, ringBottom - ringSize, left + ringSize, ringBottom)
         if (w >= h) {
@@ -1196,10 +1182,15 @@ class StandbyView(context: Context) : ViewGroup(context) {
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
         batteryRing.level = level * 100 / scale
         batteryRing.charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        batteryRing.arcColor = if (batteryRing.level <= 20) context.getColor(R.color.mumu_cancel)
-            else if (night) context.getColor(R.color.mumu_aqua_night) else context.getColor(R.color.mumu_aqua)
-        batteryRing.trackColor = if (night) Color.rgb(38, 40, 46) else Color.rgb(52, 54, 62)
-        batteryRing.textColor = context.getColor(R.color.ink_dim)
+        // One step dimmer than the standby's own steps: the ring is furniture,
+        // never the thing the eye lands on. The low-charge red is dimmed too.
+        batteryRing.arcColor = when {
+            batteryRing.level <= 20 -> scaled(context.getColor(R.color.mumu_cancel), 0.55f)
+            night -> scaled(context.getColor(R.color.mumu_aqua_night), 0.5f)
+            else -> scaled(context.getColor(R.color.mumu_aqua), 0.55f)
+        }
+        batteryRing.trackColor = if (night) Color.rgb(24, 25, 30) else Color.rgb(33, 35, 41)
+        batteryRing.textColor = scaled(context.getColor(R.color.ink_dim), 0.6f)
     }
 
     /** A reply to read, on this screen: the column fades and rises in, the wings fade
