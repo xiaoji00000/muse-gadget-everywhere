@@ -330,6 +330,9 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
      *  box, and the recording running (or starting) belongs to that press, not to the button. */
     private var voiceHeld = false
     private var holdToTalk = false
+    /** The screen was opened by the standby dome's long press and the microphone still
+     *  has to be asked for: the answer to that ask must not start a recording alone. */
+    private var voiceOnEntry = false
     private var recordButton: Button? = null
     private var dictateButton: Button? = null
     /** This page opened the speech screen, or is about to. */
@@ -941,10 +944,27 @@ class ChatPage(private val activity: Activity, private val standalone: Boolean =
         activity.window.decorView.findViewWithTag<View>("chat_voice_stop")?.requestFocus()
         return true
     }
+    /** The standby dome's long press lands here, once the page is built: with the
+     *  microphone already allowed, the recording starts at once - the same one the
+     *  voice button starts, down the same path. Without it, the permission is asked
+     *  for and that is the end of the request: a grant is not a press, so
+     *  [onMicPermission] lets it go, and the next press is the one that records. */
+    fun startVoiceOnEntry() {
+        if (micGrantedNow()) startRecording()
+        else { voiceOnEntry = true; requestMic(activity) }
+    }
+
     private fun micGrantedNow() = micGranted(activity)
 
     /** The permission dialog answered; a grant starts the recording the user asked for. */
     fun onMicPermission(granted: Boolean) {
+        // Asked for by the dome's long press on the way in: the answer ends that
+        // request either way, so no recording starts with nobody pressing anything.
+        if (voiceOnEntry) {
+            voiceOnEntry = false
+            if (!granted) showImageNote(activity.getString(R.string.chat_voice_permission))
+            return
+        }
         if (!granted) { showImageNote(activity.getString(R.string.chat_voice_permission)); return }
         // A hold-to-talk press ended at the permission dialog (the finger had to lift to answer
         // it): do not start a recording nobody is holding any more. The next hold records.

@@ -25,6 +25,11 @@ import ai.muse.gadgeteverywhere.Ui.dp
 class ChatActivity : Activity() {
     private lateinit var chat: ChatPage
 
+    companion object {
+        /** Open straight into a voice note: the standby dome's long press. */
+        const val EXTRA_START_VOICE = "start_voice"
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val wide = resources.configuration.screenWidthDp >= 600
@@ -46,6 +51,8 @@ class ChatActivity : Activity() {
         setContentView(frame)
         chat = ChatPage(this, standalone = true)
         chat.build(root)
+        // The standby dome's long press: the page is built, so it can start listening now.
+        if (intent?.getBooleanExtra(EXTRA_START_VOICE, false) == true) chat.startVoiceOnEntry()
     }
 
     /** A tap on the black around (or the gaps inside) the reading column: the page decides

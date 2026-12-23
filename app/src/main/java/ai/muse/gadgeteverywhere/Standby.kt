@@ -198,6 +198,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private var shortSide = 0
 
     private var downX = 0f; private var downY = 0f; private var gestured = false
+    private var domeLongPress: Runnable? = null
+    private var domeLongFired = false
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var velocityTracker: VelocityTracker? = null
 
@@ -505,21 +507,24 @@ class StandbyView(context: Context) : ViewGroup(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x; downY = event.y; gestured = false; noteTouch()
+                domeLongFired = false; armDomeLongPress(event.x, event.y)
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
             }
             MotionEvent.ACTION_MOVE -> {
                 velocityTracker?.addMovement(event)
                 if (!gestured && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) gestured = true
-                if (gestured) noteTouch()
+                if (gestured) { disarmDomeLongPress(); noteTouch() }
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
-                if (gestured) swipe(event.x - downX, event.y - downY)
+                disarmDomeLongPress()
+                if (domeLongFired) domeLongFired = false
+                else if (gestured) swipe(event.x - downX, event.y - downY)
                 else if (!tapAt(event.x, event.y)) onTapOutside?.invoke()
                 velocityTracker?.recycle(); velocityTracker = null
             }
-            MotionEvent.ACTION_CANCEL -> { gestured = false; velocityTracker?.recycle(); velocityTracker = null }
+            MotionEvent.ACTION_CANCEL -> { gestured = false; disarmDomeLongPress(); domeLongFired = false; velocityTracker?.recycle(); velocityTracker = null }
         }
         super.dispatchTouchEvent(event)
         return true
@@ -551,12 +556,39 @@ class StandbyView(context: Context) : ViewGroup(context) {
         }
     }
 
-    private fun openChat() {
+    /** A press that stays on the dome band grows into a long press: still down after the
+     *  system's long-press timeout, it opens the chat already recording (see openChat).
+     *  Any travel disarms it - the gesture is a scroll or a swipe instead - and lifting
+     *  the finger disarms it too, leaving the plain tap to open the chat as before.
+     *  When it has fired, the lift that follows is spent: dispatchTouchEvent swallows it,
+     *  so the chat does not open twice. */
+    private fun armDomeLongPress(x: Float, y: Float) {
+        disarmDomeLongPress()
+        if (!domeHit(x - wanderX, y - wanderY)) return
+        val press = Runnable {
+            domeLongPress = null
+            domeLongFired = true
+            noteTouch()
+            openChat(voice = true)
+        }
+        domeLongPress = press
+        postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
+    }
+
+    private fun disarmDomeLongPress() {
+        domeLongPress?.let { removeCallbacks(it) }
+        domeLongPress = null
+    }
+
+    private fun openChat(voice: Boolean = false) {
         seenCard = LastCard.current(context)
         // The dome opens the conversation's own screen; ControlActivity's chat page stays in
-        // its navigation as the fallback.
+        // its navigation as the fallback. A long press on the dome asks the chat screen
+        // to open already recording a voice note.
         context.startActivity(
-            Intent(context, ChatActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            Intent(context, ChatActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).apply {
+                if (voice) putExtra(ChatActivity.EXTRA_START_VOICE, true)
+            }
         )
     }
 
