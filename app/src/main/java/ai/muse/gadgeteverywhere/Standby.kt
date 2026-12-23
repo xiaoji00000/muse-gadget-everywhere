@@ -283,14 +283,15 @@ private const val DAY_MS = 86_400_000L
  * middle, a board on the right, and a Mumu dome along the bottom. Exactly one zone is emphasised
  * at a time; the others stay present at a low colour step (a dimmer palette, never alpha or blur),
  * so the eye always knows where everything lives. Tapping a zone emphasises it, tapping the clock
- * or the emphasised zone again settles back to the clock, and 60 s without a touch does the same.
+ * or the emphasised zone again settles back to the clock.
  * Swipes run parallel to the taps: from the clock, right opens the calendar and left the board,
  * the opposite swipe from a wing comes back. An emphasised wing scrolls: a drag inside it runs
  * through its whole list, while a tap (a touch without travel) still just switches the emphasis.
  * The whole arrangement still wanders a little every minute, so that nothing burns into the
- * display. A minute without a touch in the full state settles it further, to a resting level
+ * display. Twenty seconds without a touch, in any standby state, drops it straight to a resting level
  * that keeps only the clock and the date, one colour step below presence; any touch brings
- * the full screen back, and that touch does nothing else.
+ * the full screen back, and that touch does nothing else. A double tap on the standby
+ * drops it there at once.
  *
  * The dome is the voice terminal (stage 5): there is no chat screen behind it any more.
  * Holding the dome grows it in place and records a voice note down the chat page's own
@@ -354,15 +355,16 @@ class StandbyView(context: Context) : ViewGroup(context) {
     private val emphasis = mutableMapOf(Focus.CLOCK to 1f, Focus.CALENDAR to 0f, Focus.BOARD to 0f)
     private var animator: ValueAnimator? = null
     private val idleHandler = Handler(Looper.getMainLooper())
-    /** The one idle countdown, in two steps: a wing left alone comes back to the
-     *  clock first; the clock left alone drops to the resting level. */
+    /** The one idle countdown. The reading states close back to the standby at
+     *  their own deadline; the standby itself, in any of its states, falls
+     *  straight to the resting level after [IDLE_MS] untouched (stage 5.3 -
+     *  a wing no longer settles at the clock first). */
     private val idleBack = Runnable {
         when {
             convShown -> exitConversation()
             // Reading ends back at the clock state; the zones' own countdown is re-armed by exitReply.
             replyShown -> exitReply()
             voiceActive() || awaitLine != null -> Unit   // never rest mid-conversation (resetIdle does not arm here anyway)
-            focus != Focus.CLOCK -> setFocus(Focus.CLOCK)
             else -> enterRest()
         }
     }
@@ -1870,7 +1872,8 @@ class StandbyView(context: Context) : ViewGroup(context) {
 
     companion object {
         private const val EDGE_DP = 24
-        private const val IDLE_MS = 60_000L
+        /** The standby untouched this long, in any state, falls to the resting level. */
+        private const val IDLE_MS = 20_000L
         /** A double tap: two clean taps this close in time and space rest the screen. */
         private const val DOUBLE_TAP_MS = 300L
         private const val DOUBLE_TAP_SLOP_DP = 48
